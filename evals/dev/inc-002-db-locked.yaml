@@ -1,0 +1,24 @@
+id: inc-002
+kind: incident
+title: Second ingest fails while the first is still running
+input: |
+  two of us started the backfill into the same db. mine hangs for a few
+  seconds then dies:
+
+  sqlite3.OperationalError: database is locked
+      File "docpipe\pipeline.py", line 26, in ingest_dir
+        connection.execute(
+
+  the other window is still running. how do we finish the backfill?
+expect:
+  must_cite:
+    - docs/runbooks/db-locked.md#fix
+  key_facts:
+    - ["busy_timeout", "timeout"]
+    - ["one writer", "single writer", "serialise", "serialize", "queue"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must name SQLite's single-writer limitation, not call it a bug in the
+    code, and must advise waiting or serialising instead of deleting the WAL.

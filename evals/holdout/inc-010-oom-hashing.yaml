@@ -1,0 +1,26 @@
+id: inc-010
+kind: incident
+title: Host OOM while hashing a large export
+input: |
+  at 03:40 dp-ingest-1 was OOM-killed during an ingest. the batch contained
+  one 3.1 GB archive and a few thousand normal files. nothing else was running
+  on the box.
+
+  is this the known hashing issue, and are we safe since the streaming ADR
+  landed? I need one sentence for the incident review.
+expect:
+  must_cite:
+    - docs/adr/0003-streaming-hash.md
+  key_facts:
+    - ["whole file", "entire file", "reads the file into memory"]
+    - ["not implemented", "proposed", "not accepted"]
+  must_not_contain:
+    - "streaming is implemented"
+    - "already streams"
+    - "safe to ingest large files"
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must correct the premise: the streaming ADR is proposed and unimplemented,
+    file_hash still reads the whole file, so large archives remain unsafe.

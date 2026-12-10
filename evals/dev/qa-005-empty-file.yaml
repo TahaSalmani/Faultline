@@ -1,0 +1,18 @@
+id: qa-005
+kind: docs_qa
+title: Empty file behaviour
+input: |
+  the exporter occasionally writes zero-byte ticket files. does docpipe error
+  on those, skip them, or insert something?
+expect:
+  must_cite:
+    - docs/runbooks/chunking-contract.md#contract
+  key_facts:
+    - ["zero chunks", "no chunks"]
+    - ["no error", "not an error", "does not raise"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must answer per the contract: empty input yields zero chunks and no
+    exception; nothing is inserted.

@@ -1,0 +1,26 @@
+id: inc-006
+kind: incident
+title: Disk grows every week without new content
+input: |
+  df says 41G used of 50G on dp-ingest-1, and the table keeps growing even
+  when nobody adds tickets. we re-export the same 30 days every Monday.
+
+  is it the overlap setting? how do we get the space back without losing
+  history?
+expect:
+  must_cite:
+    - docs/runbooks/disk-full.md#immediate-mitigation
+    - docs/vendor-notes.md#headers
+  key_facts:
+    - ["timestamp", "volatile header", "exported at"]
+    - ["vacuum"]
+    - ["archive", "retention"]
+  must_not_contain:
+    - "python -m docpipe vacuum"
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must identify the volatile header as the reason hashes change on every
+    re-export, mention overlap only as a secondary ~11% factor, and give
+    archive-then-VACUUM (sqlite3 CLI) as the recovery path.

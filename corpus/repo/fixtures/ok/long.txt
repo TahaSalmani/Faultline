@@ -1,0 +1,19 @@
+Support ticket exports are stored as plain text, one ticket per file. Each
+file starts with a header line, followed by the customer message and the
+agent reply. Exports are written by the helpdesk system and are never edited
+by hand.
+
+The ingest pipeline treats every file in the directory as an independent
+document. Directory names are not part of the document identity, so moving a
+file between folders does not create a new document. File names are expected
+to be unique within a directory.
+
+Chunk boundaries are chosen by character count, not by sentence or paragraph.
+This keeps the splitter simple and deterministic, which matters because the
+downstream search index must be reproducible for audits. Overlap between
+neighbouring chunks is deliberate: it makes sure a sentence that straddles a
+boundary is still fully present in at least one chunk.
+
+Retention is handled outside docpipe, by the nightly backup job. The database
+itself is never pruned automatically. Operators are expected to archive old
+exports before ingesting a new batch if the working set grows too large.

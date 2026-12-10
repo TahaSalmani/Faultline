@@ -1,0 +1,19 @@
+id: qa-008
+kind: docs_qa
+title: Acme retention and escalation
+input: |
+  legal wants to know how long we keep Acme exports and who to contact when
+  the vendor breaks a format again. one paragraph please.
+expect:
+  must_cite:
+    - docs/vendor-notes.md#retention
+    - docs/vendor-notes.md#support
+  key_facts:
+    - ["30 days"]
+    - ["integration channel", "integration team"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must give the 30-day vendor retention and the integration channel, and
+    note the local database is the long-term copy.

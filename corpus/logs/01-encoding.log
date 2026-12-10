@@ -1,0 +1,15 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "docpipe\__main__.py", line 5, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "docpipe\cli.py", line 21, in main
+    count = ingest_dir(args.directory, args.config)
+  File "docpipe\pipeline.py", line 22, in ingest_dir
+    text = read_text(path, config["encoding"])
+  File "docpipe\reader.py", line 4, in read_text
+    return handle.read()
+           ~~~~~~~~~~~^^
+  File "<frozen codecs>", line 325, in decode
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe9 in position 3: invalid continuation byte

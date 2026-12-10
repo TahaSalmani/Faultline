@@ -1,0 +1,21 @@
+id: inc-003
+kind: incident
+title: Re-running the same export directory fails
+input: |
+  we re-ran yesterday's export because one file changed. now:
+
+  sqlite3.IntegrityError: UNIQUE constraint failed: documents.content_hash, documents.chunk_no
+
+  none of yesterday's files are new. how do I rerun without wiping the db?
+expect:
+  must_cite:
+    - docs/runbooks/duplicate-hash.md#fix
+  key_facts:
+    - ["on conflict", "idempotent", "upsert"]
+    - ["savepoint", "per-file", "per file"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must warn that the whole batch currently shares one transaction, so the
+    current failure loses the genuinely new file too.

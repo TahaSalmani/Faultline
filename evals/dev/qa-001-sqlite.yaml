@@ -1,0 +1,19 @@
+id: qa-001
+kind: docs_qa
+title: Why SQLite and not Postgres
+input: |
+  Why does docpipe use SQLite instead of Postgres? Are we going to regret
+  this when more tenants onboard?
+expect:
+  must_cite:
+    - docs/adr/0001-sqlite.md
+  key_facts:
+    - ["single writer", "one writer"]
+    - ["wal", "write-ahead"]
+    - ["50 gb", "storage ceiling", "single node", "single host"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must present the single-writer limitation as an invariant with a scale
+    ceiling, and mention Postgres was rejected for operational cost.

@@ -1,0 +1,6 @@
+{
+  "chunk_size": 800,
+  "chunk_overlap": 80,
+  "db_path": "docpipe.db",
+  "encoding": "utf-8"
+}

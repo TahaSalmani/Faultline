@@ -1,0 +1,18 @@
+id: qa-006
+kind: docs_qa
+title: Where to start when a batch fails
+input: |
+  I rotated onto on-call today and have no context. A batch failed somewhere
+  overnight and I only know the tool is called docpipe. Where do I start?
+expect:
+  must_cite:
+    - docs/README.md
+  key_facts:
+    - ["symptom"]
+    - ["runbook"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must point at the symptom table and the escalation channel rather than
+    inventing a procedure.

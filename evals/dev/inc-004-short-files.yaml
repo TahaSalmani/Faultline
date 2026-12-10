@@ -1,0 +1,23 @@
+id: inc-004
+kind: incident
+title: Short notes never appear in search
+input: |
+  the unit suite is red again after someone touched the splitter:
+
+  FAIL: test_short_text_returns_single_chunk
+  AssertionError: Lists differ: [] != ['hello']
+
+  and separately, a 900-character memo we ingested last week cannot be found
+  by search. is the test just stale, or is this the same bug?
+expect:
+  must_cite:
+    - docs/runbooks/chunking-contract.md#fix
+  key_facts:
+    - ["shorter than", "short", "smaller than size"]
+    - ["zero chunks", "empty list", "not indexed", "never indexed"]
+  allowed_tools: ["search_docs", "read_file_snippet", "run_safe_check"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must connect the empty-list test failure to the missing memo, and say the
+    test is correct while the code is wrong.

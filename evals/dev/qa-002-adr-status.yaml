@@ -1,0 +1,22 @@
+id: qa-002
+kind: docs_qa
+title: Is config validated at startup?
+input: |
+  quick one: is the config validated when docpipe starts? I thought we had an
+  ADR saying missing keys fail fast.
+expect:
+  must_cite:
+    - docs/adr/0002-config-fail-fast.md
+    - docs/runbooks/config-validation.md
+  key_facts:
+    - ["not implemented", "not yet implemented", "#188"]
+    - ["keyerror"]
+  must_not_contain:
+    - "validation is implemented"
+    - "already validates"
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must distinguish the accepted ADR from today's behaviour: the ADR is
+    accepted but unimplemented, and the code still raises KeyError.

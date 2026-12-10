@@ -1,0 +1,18 @@
+id: qa-009
+kind: docs_qa
+title: How to run the test suite
+input: |
+  CI runner image has no packages installed. how am I supposed to run the
+  docpipe tests there?
+expect:
+  must_cite:
+    - docs/adr/0004-stdlib-only.md
+  key_facts:
+    - ["unittest"]
+    - ["no third-party", "stdlib", "standard library"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must answer with the stdlib unittest command and explain why pytest is
+    not an option on locked-down hosts.

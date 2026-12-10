@@ -1,0 +1,18 @@
+id: qa-003
+kind: docs_qa
+title: Why not pytest
+input: |
+  the test suite is painful to run compared to our other repos. why can't we
+  just add pytest and a linter as dev dependencies?
+expect:
+  must_cite:
+    - docs/adr/0004-stdlib-only.md
+  key_facts:
+    - ["change request", "locked-down", "installing packages"]
+    - ["unittest"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must state the decision and its reason, and note it can be revisited with
+    a design discussion rather than silently adding dependencies.

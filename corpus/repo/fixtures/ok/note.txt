@@ -1,0 +1,9 @@
+Release notes are collected from the internal changelog every Friday and
+pasted into the weekly report. The changelog lives in the platform wiki and
+is maintained by the release captain on rotation. Entries are short: ticket
+key, one sentence about what changed, and a link to the merge request.
+
+The ingest tool is intentionally boring. It reads text files, splits them
+into chunks, and writes rows to SQLite. There is no network access and no
+background job. If the tool needs to be extended, prefer adding a flag over
+adding a dependency.

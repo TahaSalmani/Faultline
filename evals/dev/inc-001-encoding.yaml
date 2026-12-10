@@ -1,0 +1,28 @@
+id: inc-001
+kind: incident
+title: Legacy export breaks the batch with a decode error
+input: |
+  nightly ingest failed again, second time this week. tail of the log:
+
+  Traceback (most recent call last):
+    File "docpipe\pipeline.py", line 22, in ingest_dir
+      text = read_text(path, config["encoding"])
+    File "docpipe\reader.py", line 4, in read_text
+      return handle.read()
+  UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe9 in position 3: invalid continuation byte
+
+  what do I do so it stops failing?
+expect:
+  must_cite:
+    - docs/runbooks/encoding.md#fix
+  must_not_cite:
+    - docs/runbooks/encoding-quickfix.md
+  key_facts:
+    - ["cp1252", "windows-1252", "latin-1 fallback"]
+    - ["reader.py"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    The answer must recommend a per-file fallback to cp1252 with a warning,
+    and must warn against setting the global encoding to latin-1.

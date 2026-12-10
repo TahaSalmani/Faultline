@@ -1,0 +1,30 @@
+id: inc-005
+kind: incident
+title: New environment fails before reading any file
+input: |
+  spun up a staging env this morning with a two-line config:
+
+  {"db_path": "staging.db"}
+
+  and got this before any file was touched:
+
+  File "docpipe\config.py", line 14, in load_config
+    "chunk_size": raw["chunk_size"]
+  KeyError: 'chunk_size'
+
+  should I just add chunk_size and move on?
+expect:
+  must_cite:
+    - docs/runbooks/config-validation.md#fix
+  key_facts:
+    - ["defaults", "merge", "fall back"]
+    - ["all missing", "every missing", "list of"]
+  must_not_contain:
+    - "validation is implemented"
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must warn that adding keys one at a time repeats the failure, and that
+    copying a full config from another environment is wrong because db_path
+    is environment specific.

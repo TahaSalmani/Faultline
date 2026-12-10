@@ -1,0 +1,20 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "docpipe\__main__.py", line 5, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "docpipe\cli.py", line 21, in main
+    count = ingest_dir(args.directory, args.config)
+  File "docpipe\pipeline.py", line 26, in ingest_dir
+    connection.execute(
+    ~~~~~~~~~~~~~~~~~~^
+        "INSERT INTO documents (path, content_hash, chunk_no, body) "
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        "VALUES (?, ?, ?, ?)",
+        ^^^^^^^^^^^^^^^^^^^^^^
+        (path, digest, index, body),
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+sqlite3.IntegrityError: UNIQUE constraint failed: documents.content_hash, documents.chunk_no

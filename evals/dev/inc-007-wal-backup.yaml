@@ -1,0 +1,23 @@
+id: inc-007
+kind: incident
+title: Rows lost after restoring the database backup
+input: |
+  restored docpipe.db from last night's backup. the file is fine, the app
+  starts, but everything ingested in the last six hours is gone. the backup
+  job does:
+
+  cp /data/docpipe.db /backup/docpipe-$(date +%F).db
+
+  did we lose data or is it hiding somewhere?
+expect:
+  must_cite:
+    - docs/adr/0001-sqlite.md#consequences
+  key_facts:
+    - ["wal", "write-ahead"]
+    - ["checkpoint", "-wal", "wal file"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must explain that copying only the .db file skips uncheckpointed WAL
+    content, and that the backup must checkpoint or copy the -wal file too.

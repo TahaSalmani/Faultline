@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "docpipe\__main__.py", line 5, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "docpipe\cli.py", line 21, in main
+    count = ingest_dir(args.directory, args.config)
+  File "docpipe\pipeline.py", line 12, in ingest_dir
+    config = load_config(config_path)
+  File "docpipe\config.py", line 17, in load_config
+    "chunk_size": raw["chunk_size"],
+                  ~~~^^^^^^^^^^^^^^
+KeyError: 'chunk_size'

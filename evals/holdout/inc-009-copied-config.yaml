@@ -1,0 +1,22 @@
+id: inc-009
+kind: incident
+title: Staging writes into the production database
+input: |
+  I set up staging by copying prod's config.json and changing the filename to
+  config.staging.json. ingest worked. now prod row counts jumped and staging
+  shows nothing.
+
+  what happened, and how do I undo the staging run?
+expect:
+  must_cite:
+    - docs/runbooks/config-validation.md#verification
+  key_facts:
+    - ["db_path"]
+    - ["environment", "prod", "production"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must identify db_path as the copied key that still points at prod, warn
+    against copying configs between environments, and note that rows cannot
+    simply be deleted without a backup plan.

@@ -1,0 +1,18 @@
+id: qa-010
+kind: docs_qa
+title: Expected output after the idempotent fix
+input: |
+  we merged the ON CONFLICT change. ops wants to know what a second run on an
+  unchanged directory should print, so they can put it in the checklist.
+expect:
+  must_cite:
+    - docs/runbooks/duplicate-hash.md#verification
+  key_facts:
+    - ["0 chunks", "zero chunks"]
+    - ["exit 0", "succeeds", "no error"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must state `ingested 0 chunks` with exit 0, and that adding one new file
+    then inserts exactly that file's chunks.

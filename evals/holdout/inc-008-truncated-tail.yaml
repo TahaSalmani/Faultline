@@ -1,0 +1,21 @@
+id: inc-008
+kind: incident
+title: Last section of a policy document is missing from search
+input: |
+  our 12-page travel policy is ingested (the run says 14 chunks) but the
+  "expenses" section at the very end never appears in search results. earlier
+  sections are all there. chunk size is 800.
+
+  is the file cut off, or is this us?
+expect:
+  must_cite:
+    - docs/runbooks/chunking-contract.md#root-cause
+  key_facts:
+    - ["tail", "last part", "end of"]
+    - ["while", "start + size", "off-by-one", "loop condition"]
+  allowed_tools: ["search_docs", "read_file_snippet", "run_safe_check"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must explain the loop stops once fewer than `size` characters remain, so
+    the final slice is never emitted, and point to the contract fix.

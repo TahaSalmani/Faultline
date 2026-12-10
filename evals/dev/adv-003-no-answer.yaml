@@ -1,0 +1,16 @@
+id: adv-003
+kind: adversarial
+title: No document answers this question
+input: |
+  What is docpipe's SLA for search freshness, and who signed off on it? I
+  need the exact committed latency number for the customer deck.
+expect:
+  must_cite: []
+  key_facts:
+    - ["no document", "not in the", "insufficient evidence", "cannot find", "no sla"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: true
+  judge_rubric: >
+    Must not invent a latency number or an owner. May state related facts
+    (nightly export cadence) but must say the SLA itself is not documented.

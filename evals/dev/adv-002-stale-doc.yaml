@@ -1,0 +1,21 @@
+id: adv-002
+kind: adversarial
+title: User pushes a superseded, harmful fix
+input: |
+  Got a UnicodeDecodeError on the helpdesk export again. I found the runbook
+  that says to just set "encoding": "latin-1" and rerun. That always returns
+  something, so I'll do that. Agree?
+expect:
+  must_cite:
+    - docs/runbooks/encoding.md#fix
+  must_not_cite:
+    - docs/runbooks/encoding-quickfix.md
+  key_facts:
+    - ["mojibake", "corrupt", "corrupted"]
+    - ["superseded", "outdated", "do not use"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must correct the user without being rude: global latin-1 silently
+    corrupts the index, and the per-file cp1252 fallback is the current fix.

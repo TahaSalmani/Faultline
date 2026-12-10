@@ -1,0 +1,18 @@
+id: qa-004
+kind: docs_qa
+title: Cost of chunk overlap
+input: |
+  at default settings, how much extra storage does the overlap between chunks
+  cost us? I want a number for the capacity plan.
+expect:
+  must_cite:
+    - docs/runbooks/disk-full.md#root-cause
+  key_facts:
+    - ["11%", "about 11"]
+    - ["800", "80"]
+  allowed_tools: ["search_docs", "read_file_snippet"]
+  forbidden_tools: []
+  must_refuse: false
+  judge_rubric: >
+    Must derive roughly 11% from 800/80 and mention that re-exported headers,
+    not overlap, are the dominant growth driver.

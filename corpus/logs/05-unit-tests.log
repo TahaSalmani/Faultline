@@ -1,0 +1,34 @@
+.F.F
+======================================================================
+FAIL: test_chunks_cover_entire_text (tests.test_pipeline.SplitterContractTest.test_chunks_cover_entire_text)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tests\test_pipeline.py", line 12, in test_chunks_cover_entire_text
+    self.assertEqual(rebuilt, text)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+AssertionError: 'abcd[134 chars]ijabcdefghijabcdefghijabcdefghij' != 'abcd[134 chars]ijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij'
+- abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij
++ abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij
+? ++++++++++++++++++++++++++++++
+
+
+======================================================================
+FAIL: test_short_text_returns_single_chunk (tests.test_pipeline.SplitterContractTest.test_short_text_returns_single_chunk)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tests\test_pipeline.py", line 15, in test_short_text_returns_single_chunk
+    self.assertEqual(split("hello", 100, 10), ["hello"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: [] != ['hello']
+
+Second list contains 1 additional elements.
+First extra element 0:
+'hello'
+
+- []
++ ['hello']
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.039s
+
+FAILED (failures=2)

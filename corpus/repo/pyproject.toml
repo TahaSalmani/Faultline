@@ -1,0 +1,9 @@
+[project]
+name = "docpipe"
+version = "0.4.2"
+description = "Internal document ingest CLI"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
