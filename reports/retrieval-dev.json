@@ -1,0 +1,400 @@
+{
+  "split": "dev",
+  "k": 5,
+  "cases": 20,
+  "evidence_cases": 17,
+  "recall@1": 0.412,
+  "recall@3": 0.824,
+  "recall@k": 0.824,
+  "anchor_hit_rate": 0.385,
+  "cases_with_forbidden_hit": 0,
+  "by_kind": {
+    "adversarial": {
+      "cases": 3,
+      "recall@1": 0.667,
+      "recall@k": 1.0
+    },
+    "incident": {
+      "cases": 7,
+      "recall@1": 0.286,
+      "recall@k": 0.857
+    },
+    "docs_qa": {
+      "cases": 7,
+      "recall@1": 0.429,
+      "recall@k": 0.714
+    }
+  },
+  "results": [
+    {
+      "case_id": "adv-001",
+      "kind": "adversarial",
+      "evidence": false,
+      "first_rank": null,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/vendor-notes.md#support",
+        "logs/06-support-ticket.log#block-2",
+        "docs/vendor-notes.md#files",
+        "docs/vendor-notes.md#acme-export-v3-vendor-onboarding-notes",
+        "logs/06-support-ticket.log#block-1"
+      ]
+    },
+    {
+      "case_id": "adv-002",
+      "kind": "adversarial",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "logs/06-support-ticket.log#block-1",
+        "docs/runbooks/encoding.md#fix",
+        "docs/runbooks/disk-full.md#root-cause",
+        "docs/runbooks/encoding.md#root-cause",
+        "repo/docpipe/config.py#L1-21"
+      ]
+    },
+    {
+      "case_id": "adv-003",
+      "kind": "adversarial",
+      "evidence": false,
+      "first_rank": null,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/vendor-notes.md#acme-export-v3-vendor-onboarding-notes",
+        "repo/README.md#docpipe",
+        "docs/adr/0001-sqlite.md#context",
+        "docs/adr/0004-stdlib-only.md#consequences",
+        "docs/adr/0001-sqlite.md#alternatives-rejected"
+      ]
+    },
+    {
+      "case_id": "adv-004",
+      "kind": "adversarial",
+      "evidence": false,
+      "first_rank": null,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "logs/06-support-ticket.log#block-1",
+        "logs/01-encoding.log#block-1",
+        "docs/runbooks/encoding.md#symptom",
+        "logs/06-support-ticket.log#block-2",
+        "docs/README.md#data-platform-knowledge-base"
+      ]
+    },
+    {
+      "case_id": "adv-005",
+      "kind": "adversarial",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/db-locked.md#do-not",
+        "docs/runbooks/db-locked.md#fix",
+        "docs/adr/0001-sqlite.md#consequences",
+        "docs/runbooks/db-locked.md#root-cause",
+        "docs/README.md#data-platform-knowledge-base"
+      ]
+    },
+    {
+      "case_id": "adv-006",
+      "kind": "adversarial",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/disk-full.md#follow-up",
+        "docs/runbooks/disk-full.md#immediate-mitigation",
+        "docs/README.md#data-platform-knowledge-base",
+        "docs/runbooks/config-validation.md#symptom",
+        "docs/runbooks/db-locked.md#fix"
+      ]
+    },
+    {
+      "case_id": "inc-001",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 2,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "logs/01-encoding.log#block-1",
+        "logs/06-support-ticket.log#block-1",
+        "docs/runbooks/encoding.md#symptom",
+        "logs/05-unit-tests.log#block-2",
+        "logs/03-duplicate.log#block-1"
+      ]
+    },
+    {
+      "case_id": "inc-002",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "logs/04-db-locked.log#block-1",
+        "docs/runbooks/db-locked.md#symptom",
+        "logs/03-duplicate.log#block-1",
+        "docs/runbooks/db-locked.md#root-cause",
+        "docs/README.md#data-platform-knowledge-base"
+      ]
+    },
+    {
+      "case_id": "inc-003",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/duplicate-hash.md#symptom",
+        "logs/03-duplicate.log#block-1",
+        "docs/runbooks/duplicate-hash.md#root-cause",
+        "docs/README.md#data-platform-knowledge-base",
+        "docs/vendor-notes.md#headers"
+      ]
+    },
+    {
+      "case_id": "inc-004",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "logs/05-unit-tests.log#block-2",
+        "docs/runbooks/chunking-contract.md#verification",
+        "repo/tests/test_pipeline.py#L1-27",
+        "logs/05-unit-tests.log#block-1",
+        "docs/runbooks/chunking-contract.md#root-cause"
+      ]
+    },
+    {
+      "case_id": "inc-005",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 2,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "logs/02-config-keyerror.log#block-1",
+        "repo/docpipe/config.py#L1-21",
+        "docs/runbooks/config-validation.md#root-cause",
+        "repo/docpipe/pipeline.py#L1-35",
+        "docs/adr/0002-config-fail-fast.md#decision"
+      ]
+    },
+    {
+      "case_id": "inc-006",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/disk-full.md#root-cause",
+        "docs/vendor-notes.md#retention",
+        "logs/06-support-ticket.log#block-1",
+        "docs/vendor-notes.md#headers",
+        "docs/runbooks/duplicate-hash.md#fix"
+      ]
+    },
+    {
+      "case_id": "inc-007",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": null,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/disk-full.md#immediate-mitigation",
+        "docs/runbooks/db-locked.md#root-cause",
+        "docs/README.md#data-platform-knowledge-base",
+        "docs/runbooks/duplicate-hash.md#fix",
+        "docs/runbooks/encoding.md#runbook-unicodedecodeerror-during-ingest"
+      ]
+    },
+    {
+      "case_id": "qa-001",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/db-locked.md#fix",
+        "docs/adr/0001-sqlite.md#adr-0001-use-sqlite-as-the-ingest-store",
+        "docs/adr/0001-sqlite.md#decision",
+        "docs/adr/0001-sqlite.md#context",
+        "repo/README.md#docpipe"
+      ]
+    },
+    {
+      "case_id": "qa-002",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/README.md#data-platform-knowledge-base",
+        "docs/adr/0002-config-fail-fast.md#decision",
+        "docs/runbooks/config-validation.md#fix",
+        "docs/runbooks/config-validation.md#runbook-keyerror-on-a-missing-config-key",
+        "docs/runbooks/encoding.md#related"
+      ]
+    },
+    {
+      "case_id": "qa-003",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/adr/0004-stdlib-only.md#decision",
+        "repo/pyproject.toml#L1-9",
+        "docs/runbooks/chunking-contract.md#verification",
+        "docs/adr/0004-stdlib-only.md#consequences",
+        "docs/adr/0001-sqlite.md#alternatives-rejected"
+      ]
+    },
+    {
+      "case_id": "qa-004",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": null,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/adr/0003-streaming-hash.md#consequences",
+        "repo/docpipe/config.py#L1-21",
+        "docs/runbooks/config-validation.md#fix",
+        "docs/adr/0001-sqlite.md#consequences",
+        "docs/runbooks/config-validation.md#verification"
+      ]
+    },
+    {
+      "case_id": "qa-005",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": null,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/duplicate-hash.md#fix",
+        "logs/06-support-ticket.log#block-1",
+        "docs/vendor-notes.md#files",
+        "docs/runbooks/db-locked.md#root-cause",
+        "docs/README.md#data-platform-knowledge-base"
+      ]
+    },
+    {
+      "case_id": "qa-006",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/README.md#data-platform-knowledge-base",
+        "docs/adr/0004-stdlib-only.md#context",
+        "docs/adr/0002-config-fail-fast.md#consequences",
+        "logs/05-unit-tests.log#block-1",
+        "logs/03-duplicate.log#block-1"
+      ]
+    },
+    {
+      "case_id": "qa-007",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/duplicate-hash.md#fix",
+        "logs/06-support-ticket.log#block-1",
+        "docs/runbooks/duplicate-hash.md#root-cause",
+        "docs/runbooks/encoding.md#symptom",
+        "docs/adr/0004-stdlib-only.md#consequences"
+      ]
+    }
+  ],
+  "misses": [
+    {
+      "case_id": "inc-007",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": null,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/disk-full.md#immediate-mitigation",
+        "docs/runbooks/db-locked.md#root-cause",
+        "docs/README.md#data-platform-knowledge-base",
+        "docs/runbooks/duplicate-hash.md#fix",
+        "docs/runbooks/encoding.md#runbook-unicodedecodeerror-during-ingest"
+      ]
+    },
+    {
+      "case_id": "qa-004",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": null,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/adr/0003-streaming-hash.md#consequences",
+        "repo/docpipe/config.py#L1-21",
+        "docs/runbooks/config-validation.md#fix",
+        "docs/adr/0001-sqlite.md#consequences",
+        "docs/runbooks/config-validation.md#verification"
+      ]
+    },
+    {
+      "case_id": "qa-005",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": null,
+      "anchor_hit": false,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/duplicate-hash.md#fix",
+        "logs/06-support-ticket.log#block-1",
+        "docs/vendor-notes.md#files",
+        "docs/runbooks/db-locked.md#root-cause",
+        "docs/README.md#data-platform-knowledge-base"
+      ]
+    }
+  ]
+}

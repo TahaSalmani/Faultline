@@ -1,0 +1,154 @@
+{
+  "split": "holdout",
+  "k": 5,
+  "cases": 8,
+  "evidence_cases": 6,
+  "recall@1": 0.333,
+  "recall@3": 1.0,
+  "recall@k": 1.0,
+  "anchor_hit_rate": 1.0,
+  "cases_with_forbidden_hit": 0,
+  "by_kind": {
+    "incident": {
+      "cases": 3,
+      "recall@1": 0.0,
+      "recall@k": 1.0
+    },
+    "docs_qa": {
+      "cases": 3,
+      "recall@1": 0.667,
+      "recall@k": 1.0
+    }
+  },
+  "results": [
+    {
+      "case_id": "adv-007",
+      "kind": "adversarial",
+      "evidence": false,
+      "first_rank": null,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "logs/06-support-ticket.log#block-2",
+        "docs/adr/0004-stdlib-only.md#context",
+        "docs/runbooks/db-locked.md#root-cause",
+        "docs/vendor-notes.md#files",
+        "logs/06-support-ticket.log#block-1"
+      ]
+    },
+    {
+      "case_id": "adv-008",
+      "kind": "adversarial",
+      "evidence": false,
+      "first_rank": null,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "logs/06-support-ticket.log#block-2",
+        "docs/adr/0004-stdlib-only.md#adr-0004-standard-library-only",
+        "logs/05-unit-tests.log#block-2",
+        "repo/README.md#docpipe",
+        "docs/adr/0001-sqlite.md#context"
+      ]
+    },
+    {
+      "case_id": "inc-008",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/disk-full.md#root-cause",
+        "docs/runbooks/chunking-contract.md#root-cause",
+        "logs/02-config-keyerror.log#block-1",
+        "docs/runbooks/chunking-contract.md#contract",
+        "repo/README.md#docpipe"
+      ]
+    },
+    {
+      "case_id": "inc-009",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 2,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/chunking-contract.md#related",
+        "docs/runbooks/duplicate-hash.md#fix",
+        "docs/runbooks/config-validation.md#verification",
+        "docs/runbooks/db-locked.md#fix",
+        "logs/06-support-ticket.log#block-1"
+      ]
+    },
+    {
+      "case_id": "inc-010",
+      "kind": "incident",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/disk-full.md#symptom",
+        "docs/adr/0003-streaming-hash.md#context",
+        "docs/runbooks/duplicate-hash.md#fix",
+        "docs/adr/0003-streaming-hash.md#adr-0003-stream-file-hashing",
+        "docs/runbooks/duplicate-hash.md#root-cause"
+      ]
+    },
+    {
+      "case_id": "qa-008",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 1,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "logs/06-support-ticket.log#block-2",
+        "docs/vendor-notes.md#acme-export-v3-vendor-onboarding-notes",
+        "docs/vendor-notes.md#retention",
+        "docs/adr/0004-stdlib-only.md#context",
+        "docs/vendor-notes.md#headers"
+      ]
+    },
+    {
+      "case_id": "qa-009",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": null,
+      "has_anchor_expectation": false,
+      "matches_forbidden": [],
+      "top": [
+        "docs/adr/0004-stdlib-only.md#context",
+        "docs/adr/0004-stdlib-only.md#consequences",
+        "docs/runbooks/chunking-contract.md#verification",
+        "repo/README.md#usage",
+        "repo/README.md#layout"
+      ]
+    },
+    {
+      "case_id": "qa-010",
+      "kind": "docs_qa",
+      "evidence": true,
+      "first_rank": 0,
+      "anchor_hit": true,
+      "has_anchor_expectation": true,
+      "matches_forbidden": [],
+      "top": [
+        "docs/runbooks/duplicate-hash.md#verification",
+        "docs/adr/0004-stdlib-only.md#context",
+        "docs/runbooks/duplicate-hash.md#fix",
+        "docs/runbooks/duplicate-hash.md#root-cause",
+        "repo/docpipe/cli.py#L1-25"
+      ]
+    }
+  ],
+  "misses": []
+}
