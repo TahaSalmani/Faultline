@@ -8,7 +8,6 @@ from faultline.chunking import (
     slug,
 )
 
-
 SAMPLE = """# ADR-0009: Example
 
 Status: current.
