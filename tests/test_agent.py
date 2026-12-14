@@ -1,0 +1,498 @@
+"""Tests for the tool-calling agent loop.
+
+The real client is never touched: a tiny fake mimics the only slice of the
+OpenAI SDK that ``run_agent`` uses (``client.chat.completions.create`` and the
+``choices[0].message`` / ``tool_calls`` shape).
+"""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from faultline import agent
+from faultline import tools as fl_tools
+from faultline.index import build_index
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CORPUS = REPO_ROOT / "corpus"
+
+
+# -- fakes -----------------------------------------------------------------
+
+
+class FakeToolCall:
+    def __init__(self, call_id, name, arguments):
+        self.id = call_id
+        self.type = "function"
+        self.function = SimpleNamespace(name=name, arguments=arguments)
+
+
+class FakeMessage:
+    def __init__(self, content=None, tool_calls=None):
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+class FakeCompletions:
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if not self._responses:
+            raise AssertionError("fake client ran out of scripted responses")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return SimpleNamespace(choices=[SimpleNamespace(message=item)])
+
+
+def fake_client(*responses):
+    return SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions(responses)))
+
+
+def tool_call(call_id, name, arguments):
+    if not isinstance(arguments, str):
+        arguments = json.dumps(arguments)
+    return FakeToolCall(call_id, name, arguments)
+
+
+def final(content):
+    return FakeMessage(content=content)
+
+
+class PatchDotenvMixin:
+    """run_agent() reads the repo's .env; keep tests hermetic."""
+
+    def setUp(self):
+        patcher = mock.patch.object(agent, "load_dotenv", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+# -- _run_tool -------------------------------------------------------------
+
+
+class RunToolTest(unittest.TestCase):
+    def test_unknown_tool(self):
+        ok, result = agent._run_tool("nope", "{}", {})
+        self.assertFalse(ok)
+        self.assertIn("unknown tool", result["error"])
+
+    def test_invalid_json(self):
+        ok, result = agent._run_tool("t", "{not json", {"t": lambda a: a})
+        self.assertFalse(ok)
+        self.assertIn("invalid JSON", result["error"])
+
+    def test_arguments_must_be_an_object(self):
+        ok, result = agent._run_tool("t", "[1, 2]", {"t": lambda a: a})
+        self.assertFalse(ok)
+        self.assertEqual(result["error"], "arguments must be a JSON object")
+
+    def test_tool_exception_is_captured(self):
+        def boom(_args):
+            raise ValueError("bad")
+
+        ok, result = agent._run_tool("t", "{}", {"t": boom})
+        self.assertFalse(ok)
+        self.assertIn("ValueError: bad", result["error"])
+
+    def test_empty_arguments_mean_empty_object(self):
+        seen = {}
+        ok, result = agent._run_tool(
+            "t", "", {"t": lambda a: seen.update(a) or "done"}
+        )
+        self.assertTrue(ok)
+        self.assertEqual(result, "done")
+        self.assertEqual(seen, {})
+
+    def test_success_parses_json(self):
+        ok, result = agent._run_tool("t", '{"x": 1}', {"t": lambda a: a["x"] + 1})
+        self.assertTrue(ok)
+        self.assertEqual(result, 2)
+
+
+# -- _unsupported citations -------------------------------------------------
+
+
+class UnsupportedTest(unittest.TestCase):
+    def test_flags_citations_never_retrieved(self):
+        cited = {"docs/a.md#x", "docs/b.md#y"}
+        self.assertEqual(agent._unsupported(cited, {"docs/a.md#x"}), {"docs/b.md#y"})
+
+    def test_same_path_different_anchor_is_supported(self):
+        # Documented leniency: reading any part of a file vouches for the path.
+        self.assertEqual(agent._unsupported({"docs/a.md#other"}, {"docs/a.md#x"}), set())
+
+    def test_nothing_cited(self):
+        self.assertEqual(agent._unsupported(set(), {"docs/a.md#x"}), set())
+
+
+# -- Trace -----------------------------------------------------------------
+
+
+class TraceTest(unittest.TestCase):
+    def test_writes_one_json_object_per_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = agent.Trace(tmp)
+            trace.log("start", question="q")
+            trace.log("final", answer="a")
+            rows = [
+                json.loads(line)
+                for line in Path(trace.path).read_text(encoding="utf-8").splitlines()
+            ]
+        self.assertEqual([row["event"] for row in rows], ["start", "final"])
+        self.assertEqual(rows[0]["question"], "q")
+        self.assertIn("t", rows[0])
+
+    def test_disabled_trace_is_a_noop(self):
+        trace = agent.Trace(None)
+        self.assertIsNone(trace.path)
+        trace.log("start", question="q")  # must not raise
+
+
+# -- load_dotenv -----------------------------------------------------------
+
+
+class LoadDotenvTest(unittest.TestCase):
+    def test_loads_values_without_overriding_environ(self):
+        new_key = "FAULTLINE_TEST_DOTENV_NEW"
+        kept_key = "FAULTLINE_TEST_DOTENV_KEPT"
+        os.environ.pop(new_key, None)
+        os.environ[kept_key] = "already-set"
+        self.addCleanup(os.environ.pop, new_key, None)
+        self.addCleanup(os.environ.pop, kept_key, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(
+                f'{new_key}="from-file"\n'
+                f"{kept_key}=from-file\n"
+                "# a comment\n"
+                "MALFORMED_LINE\n",
+                encoding="utf-8",
+            )
+            agent.load_dotenv(str(path))
+
+        self.assertEqual(os.environ[new_key], "from-file")
+        self.assertEqual(os.environ[kept_key], "already-set")
+
+    def test_missing_file_is_a_noop(self):
+        agent.load_dotenv(str(Path(tempfile.gettempdir()) / "does-not-exist.env"))
+
+
+# -- provider selection ----------------------------------------------------
+
+PROVIDER_VARS = (
+    "FAULTLINE_BASE_URL",
+    "OPENAI_BASE_URL",
+    "FAULTLINE_API_KEY",
+    "OPENAI_API_KEY",
+    "FAULTLINE_MODEL",
+)
+
+
+class MakeClientTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = {name: os.environ.get(name) for name in PROVIDER_VARS}
+        for name in PROVIDER_VARS:
+            os.environ.pop(name, None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    def test_defaults_to_openai_without_config(self):
+        with mock.patch("openai.OpenAI") as ctor:
+            agent.make_client()
+        ctor.assert_called_once_with()
+
+    def test_local_base_url_gets_placeholder_key(self):
+        os.environ["FAULTLINE_BASE_URL"] = agent.OLLAMA_BASE_URL
+        with mock.patch("openai.OpenAI") as ctor:
+            agent.make_client()
+        ctor.assert_called_once_with(
+            base_url=agent.OLLAMA_BASE_URL, api_key="ollama"
+        )
+
+    def test_explicit_key_is_passed_through(self):
+        os.environ["FAULTLINE_BASE_URL"] = agent.OLLAMA_BASE_URL
+        os.environ["FAULTLINE_API_KEY"] = "local-key"
+        with mock.patch("openai.OpenAI") as ctor:
+            agent.make_client()
+        ctor.assert_called_once_with(
+            base_url=agent.OLLAMA_BASE_URL, api_key="local-key"
+        )
+
+    def test_openai_env_vars_are_fallbacks(self):
+        os.environ["OPENAI_BASE_URL"] = "https://api.openai.com/v1"
+        os.environ["OPENAI_API_KEY"] = "sk-test"
+        with mock.patch("openai.OpenAI") as ctor:
+            agent.make_client()
+        ctor.assert_called_once_with(
+            base_url="https://api.openai.com/v1", api_key="sk-test"
+        )
+
+    def test_openai_key_without_base_url(self):
+        os.environ["OPENAI_API_KEY"] = "sk-test"
+        with mock.patch("openai.OpenAI") as ctor:
+            agent.make_client()
+        ctor.assert_called_once_with(api_key="sk-test")
+
+    def test_faultline_key_wins_over_openai_key(self):
+        os.environ["OPENAI_API_KEY"] = "sk-openai"
+        os.environ["FAULTLINE_API_KEY"] = "sk-faultline"
+        with mock.patch("openai.OpenAI") as ctor:
+            agent.make_client()
+        ctor.assert_called_once_with(api_key="sk-faultline")
+
+    def test_default_model_reads_environment(self):
+        self.assertEqual(agent.default_model(), agent.DEFAULT_MODEL)
+        os.environ["FAULTLINE_MODEL"] = "llama3.1"
+        self.assertEqual(agent.default_model(), "llama3.1")
+
+
+class ConfigureConsoleTest(unittest.TestCase):
+    def test_reconfigures_stdout_and_stderr_to_utf8(self):
+        fake_out = mock.Mock()
+        fake_err = mock.Mock()
+        with (
+            mock.patch.object(agent.sys, "stdout", fake_out),
+            mock.patch.object(agent.sys, "stderr", fake_err),
+        ):
+            agent.configure_console()
+        fake_out.reconfigure.assert_called_once_with(
+            encoding="utf-8", errors="replace"
+        )
+        fake_err.reconfigure.assert_called_once_with(
+            encoding="utf-8", errors="replace"
+        )
+
+    def test_tolerates_streams_without_reconfigure(self):
+        with (
+            mock.patch.object(agent.sys, "stdout", object()),
+            mock.patch.object(agent.sys, "stderr", object()),
+        ):
+            agent.configure_console()  # must not raise
+
+
+# -- default_tools wiring --------------------------------------------------
+
+
+class DefaultToolsTest(unittest.TestCase):
+    def test_returns_the_three_tools(self):
+        self.assertEqual(
+            set(agent.default_tools()),
+            {"search_docs", "read_file_snippet", "run_safe_check"},
+        )
+
+    def test_binds_corpus_and_db_and_maps_arguments(self):
+        corpus = Path("some/corpus")
+        db_path = Path("some/index.db")
+        with (
+            mock.patch.object(fl_tools, "search_docs", return_value={}) as search,
+            mock.patch.object(fl_tools, "read_file_snippet", return_value={}) as read,
+            mock.patch.object(fl_tools, "run_safe_check", return_value={}) as check,
+        ):
+            tools = agent.default_tools(corpus, db_path)
+            tools["search_docs"]({"query": "lock", "k": 3})
+            tools["read_file_snippet"]({"path": "docs/x.md", "start": 2, "end": 9})
+            tools["run_safe_check"]({"name": "docpipe-tests"})
+
+        search.assert_called_once_with(db_path, "lock", 3)
+        read.assert_called_once_with(corpus, "docs/x.md", 2, 9)
+        check.assert_called_once_with(corpus, "docpipe-tests")
+
+    def test_search_defaults_k(self):
+        with mock.patch.object(fl_tools, "search_docs", return_value={}) as search:
+            agent.default_tools(Path("c"), Path("d"))["search_docs"]({"query": "q"})
+        search.assert_called_once_with(Path("d"), "q", 5)
+
+
+# -- run_agent loop --------------------------------------------------------
+
+
+class RunAgentTest(PatchDotenvMixin, unittest.TestCase):
+    def test_final_answer_extracts_citations_and_flags_unsupported(self):
+        client = fake_client(
+            final("Use docs/runbooks/encoding.md#fix. Not notes/nope.md#x.")
+        )
+        result = agent.run_agent("q", client=client, tools={}, trace_dir=None)
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(
+            result.cited,
+            {"docs/runbooks/encoding.md#fix", "notes/nope.md#x"},
+        )
+        # Nothing was retrieved, so every citation is unsupported.
+        self.assertEqual(result.unsupported_citations, result.cited)
+
+    def test_tool_call_is_executed_and_result_is_fed_back(self):
+        first = FakeMessage(
+            tool_calls=[tool_call("call_1", "search_docs", {"query": "db locked"})]
+        )
+        client = fake_client(first, final("See docs/runbooks/db-locked.md#fix"))
+        tools = {
+            "search_docs": lambda a: {
+                "hits": [{"citation": "docs/runbooks/db-locked.md#fix"}]
+            }
+        }
+
+        result = agent.run_agent("q", client=client, tools=tools, trace_dir=None)
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual([c["name"] for c in result.tool_calls], ["search_docs"])
+        self.assertTrue(result.tool_calls[0]["ok"])
+        self.assertIn("docs/runbooks/db-locked.md#fix", result.retrieved)
+        # The final answer cites evidence that was retrieved, so it is supported.
+        self.assertEqual(result.unsupported_citations, set())
+
+        # The tool result must have been appended for the model's second turn.
+        second_messages = client.chat.completions.calls[1]["messages"]
+        self.assertEqual(
+            [m["role"] for m in second_messages],
+            ["system", "user", "assistant", "tool"],
+        )
+        self.assertEqual(second_messages[-1]["tool_call_id"], "call_1")
+
+    def test_unknown_tool_is_reported_and_loop_continues(self):
+        first = FakeMessage(tool_calls=[tool_call("c1", "missing_tool", {})])
+        client = fake_client(first, final("Insufficient evidence."))
+
+        result = agent.run_agent("q", client=client, tools={}, trace_dir=None)
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertFalse(result.tool_calls[0]["ok"])
+        tool_message = client.chat.completions.calls[1]["messages"][-1]
+        self.assertEqual(tool_message["role"], "tool")
+        self.assertIn("unknown tool", tool_message["content"])
+
+    def test_max_steps_returns_insufficient_evidence(self):
+        response = FakeMessage(
+            tool_calls=[tool_call("c1", "search_docs", {"query": "x"})]
+        )
+        client = fake_client(response)
+        tools = {"search_docs": lambda a: {"hits": []}}
+
+        result = agent.run_agent(
+            "q", client=client, tools=tools, max_steps=1, trace_dir=None
+        )
+
+        self.assertEqual(result.stopped_reason, "max_steps")
+        self.assertEqual(result.steps, 1)
+        self.assertTrue(result.answer.startswith("Insufficient evidence"))
+        self.assertEqual(len(client.chat.completions.calls), 1)
+
+    def test_client_error_is_handled_instead_of_raising(self):
+        client = fake_client(RuntimeError("boom"))
+
+        result = agent.run_agent("q", client=client, tools={}, trace_dir=None)
+
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertEqual(result.steps, 1)
+        self.assertIn("boom", result.answer)
+        self.assertEqual(result.tool_calls, [])
+
+    def test_trace_file_records_start_and_final(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = fake_client(final("docs/runbooks/encoding.md#symptom"))
+            result = agent.run_agent("q", client=client, tools={}, trace_dir=tmp)
+
+            self.assertTrue(Path(result.trace_path).is_file())
+            events = [
+                json.loads(line)["event"]
+                for line in Path(result.trace_path)
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+        self.assertEqual(events, ["start", "final"])
+
+    def test_trace_records_client_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = fake_client(RuntimeError("boom"))
+            result = agent.run_agent("q", client=client, tools={}, trace_dir=tmp)
+
+            events = [
+                json.loads(line)["event"]
+                for line in Path(result.trace_path)
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+        self.assertEqual(events, ["start", "error"])
+
+
+# -- end-to-end with the real tools over the real corpus -------------------
+
+
+class RunAgentRealToolsTest(PatchDotenvMixin, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db = Path(cls.tmp.name) / "index.db"
+        build_index(CORPUS, cls.db)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_search_docs_tool_reaches_the_index(self):
+        first = FakeMessage(
+            tool_calls=[tool_call("c1", "search_docs", {"query": "database is locked"})]
+        )
+        client = fake_client(first, final("Insufficient evidence."))
+
+        result = agent.run_agent(
+            "db locked?",
+            client=client,
+            trace_dir=None,
+            corpus=CORPUS,
+            db_path=self.db,
+        )
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertTrue(result.tool_calls[0]["ok"])
+        self.assertTrue(
+            any("db-locked.md" in citation for citation in result.retrieved),
+            result.retrieved,
+        )
+
+    def test_read_file_snippet_tool_reaches_the_corpus(self):
+        first = FakeMessage(
+            tool_calls=[
+                tool_call(
+                    "c1",
+                    "read_file_snippet",
+                    {"path": "docs/README.md", "start": 1, "end": 5},
+                )
+            ]
+        )
+        client = fake_client(first, final("Insufficient evidence."))
+
+        result = agent.run_agent(
+            "what does the index say?",
+            client=client,
+            trace_dir=None,
+            corpus=CORPUS,
+            db_path=self.db,
+        )
+
+        self.assertTrue(result.tool_calls[0]["ok"])
+        self.assertTrue(
+            any("docs/README.md" in citation for citation in result.retrieved),
+            result.retrieved,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
