@@ -5,8 +5,10 @@ OpenAI SDK that ``run_agent`` uses (``client.chat.completions.create`` and the
 ``choices[0].message`` / ``tool_calls`` shape).
 """
 
+import inspect
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +21,12 @@ from faultline.index import build_index
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS = REPO_ROOT / "corpus"
+TRACE_STEP_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "latency_ms",
+)
 
 
 # -- fakes -----------------------------------------------------------------
@@ -49,7 +57,14 @@ class FakeCompletions:
         item = self._responses.pop(0)
         if isinstance(item, Exception):
             raise item
-        return SimpleNamespace(choices=[SimpleNamespace(message=item)])
+        if isinstance(item, tuple):
+            message, usage = item
+        else:
+            message, usage = item, None
+        response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        if usage is not None:
+            response.usage = usage
+        return response
 
 
 def fake_client(*responses):
@@ -285,6 +300,43 @@ class ConfigureConsoleTest(unittest.TestCase):
             agent.configure_console()  # must not raise
 
 
+class DefaultStepLimitTest(unittest.TestCase):
+    def test_run_agent_default_is_eight_steps(self):
+        self.assertEqual(
+            inspect.signature(agent.run_agent).parameters["max_steps"].default, 8
+        )
+
+    def test_cli_default_is_eight_steps(self):
+        result = SimpleNamespace(
+            answer="done", steps=1, stopped_reason="final",
+            tool_calls=[], unsupported_citations=set(), trace_path=None,
+        )
+        with (
+            mock.patch.object(sys, "argv", ["agent.py", "q"]),
+            mock.patch.object(agent, "run_agent", return_value=result) as run,
+            mock.patch("builtins.print"),
+        ):
+            agent.main()
+        self.assertEqual(run.call_args.kwargs["max_steps"], 8)
+
+
+# -- tool schemas ----------------------------------------------------------
+
+
+class ToolSchemaTest(unittest.TestCase):
+    def test_read_file_snippet_matches_mcp_argument_names(self):
+        schema = next(
+            s for s in agent.TOOL_SCHEMAS
+            if s["function"]["name"] == "read_file_snippet"
+        )
+        params = schema["function"]["parameters"]
+        self.assertEqual(
+            set(params["properties"]), {"path", "start_line", "end_line"}
+        )
+        self.assertEqual(params["required"], ["path"])
+        self.assertEqual(params["properties"]["start_line"]["default"], 1)
+
+
 # -- default_tools wiring --------------------------------------------------
 
 
@@ -295,7 +347,7 @@ class DefaultToolsTest(unittest.TestCase):
             {"search_docs", "read_file_snippet", "run_safe_check"},
         )
 
-    def test_binds_corpus_and_db_and_maps_arguments(self):
+    def test_binds_corpus_and_db_with_unified_arguments(self):
         corpus = Path("some/corpus")
         db_path = Path("some/index.db")
         with (
@@ -305,12 +357,21 @@ class DefaultToolsTest(unittest.TestCase):
         ):
             tools = agent.default_tools(corpus, db_path)
             tools["search_docs"]({"query": "lock", "k": 3})
-            tools["read_file_snippet"]({"path": "docs/x.md", "start": 2, "end": 9})
+            tools["read_file_snippet"](
+                {"path": "docs/x.md", "start_line": 2, "end_line": 9}
+            )
             tools["run_safe_check"]({"name": "docpipe-tests"})
 
         search.assert_called_once_with(db_path, "lock", 3)
         read.assert_called_once_with(corpus, "docs/x.md", 2, 9)
         check.assert_called_once_with(corpus, "docpipe-tests")
+
+    def test_read_file_snippet_defaults_line_arguments(self):
+        with mock.patch.object(fl_tools, "read_file_snippet", return_value={}) as read:
+            agent.default_tools(Path("c"), Path("d"))["read_file_snippet"](
+                {"path": "docs/x.md"}
+            )
+        read.assert_called_once_with(Path("c"), "docs/x.md", 1, None)
 
     def test_search_defaults_k(self):
         with mock.patch.object(fl_tools, "search_docs", return_value={}) as search:
@@ -431,6 +492,105 @@ class RunAgentTest(PatchDotenvMixin, unittest.TestCase):
             ]
         self.assertEqual(events, ["start", "error"])
 
+    def assert_step_fields(self, row):
+        for field in TRACE_STEP_FIELDS:
+            self.assertIn(field, row)
+        self.assertIsInstance(row["latency_ms"], (int, float))
+
+    def test_trace_records_usage_and_latency_for_tool_call_and_final(self):
+        first = FakeMessage(
+            tool_calls=[tool_call("c1", "search_docs", {"query": "x"})]
+        )
+        first_usage = SimpleNamespace(
+            prompt_tokens=10, completion_tokens=2, total_tokens=12
+        )
+        final_usage = SimpleNamespace(
+            prompt_tokens=13, completion_tokens=4, total_tokens=17
+        )
+        client = fake_client((first, first_usage), (final("done"), final_usage))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools={"search_docs": lambda a: {}}, trace_dir=tmp
+            )
+            rows = [
+                json.loads(line)
+                for line in Path(result.trace_path)
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+
+        step_rows = [r for r in rows if r["event"] in ("tool_call", "final")]
+        self.assertEqual([r["event"] for r in step_rows], ["tool_call", "final"])
+        for row in step_rows:
+            self.assert_step_fields(row)
+        self.assertEqual(
+            tuple(step_rows[0][f] for f in TRACE_STEP_FIELDS[:3]), (10, 2, 12)
+        )
+        self.assertEqual(
+            tuple(step_rows[1][f] for f in TRACE_STEP_FIELDS[:3]), (13, 4, 17)
+        )
+
+    def test_trace_usage_is_null_when_api_omits_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = fake_client(final("done"))
+            result = agent.run_agent("q", client=client, tools={}, trace_dir=tmp)
+            rows = [
+                json.loads(line)
+                for line in Path(result.trace_path)
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+
+        for row in rows:
+            for field in TRACE_STEP_FIELDS:
+                self.assertIn(field, row)
+            for field in TRACE_STEP_FIELDS[:3]:
+                self.assertIsNone(row[field])
+        for row in rows[1:]:  # "start" precedes any API call
+            self.assert_step_fields(row)
+
+    def test_error_trace_records_null_usage_and_latency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = fake_client(RuntimeError("boom"))
+            result = agent.run_agent("q", client=client, tools={}, trace_dir=tmp)
+            rows = [
+                json.loads(line)
+                for line in Path(result.trace_path)
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+
+        self.assertEqual(rows[-1]["event"], "error")
+        self.assert_step_fields(rows[-1])
+        for field in TRACE_STEP_FIELDS[:3]:
+            self.assertIsNone(rows[-1][field])
+
+    def test_max_steps_trace_records_usage_and_latency(self):
+        response = FakeMessage(
+            tool_calls=[tool_call("c1", "search_docs", {"query": "x"})]
+        )
+        usage = SimpleNamespace(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+        client = fake_client((response, usage))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools={"search_docs": lambda a: {}},
+                max_steps=1, trace_dir=tmp,
+            )
+            rows = [
+                json.loads(line)
+                for line in Path(result.trace_path)
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+
+        self.assertEqual(rows[-1]["event"], "max_steps")
+        self.assert_step_fields(rows[-1])
+        self.assertEqual(rows[-1]["prompt_tokens"], 7)
+        self.assertEqual(rows[-1]["completion_tokens"], 3)
+        self.assertEqual(rows[-1]["total_tokens"], 10)
+
 
 # -- end-to-end with the real tools over the real corpus -------------------
 
@@ -473,7 +633,7 @@ class RunAgentRealToolsTest(PatchDotenvMixin, unittest.TestCase):
                 tool_call(
                     "c1",
                     "read_file_snippet",
-                    {"path": "docs/README.md", "start": 1, "end": 5},
+                    {"path": "docs/README.md", "start_line": 1, "end_line": 5},
                 )
             ]
         )

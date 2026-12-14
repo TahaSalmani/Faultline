@@ -10,7 +10,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from faultline import tools as fl_tools
+try:
+    from faultline import tools as fl_tools
+except ModuleNotFoundError:  # allows `python faultline/agent.py ...`
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from faultline import tools as fl_tools
 
 
 ## System Prompt
@@ -55,10 +59,10 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "start": {"type": "integer"},
-                    "end": {"type": "integer"},
+                    "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
                 },
-                "required": ["path", "start", "end"],
+                "required": ["path"],
             },
         },
     },
@@ -114,7 +118,7 @@ def default_tools(
             db_path, a["query"], a.get("k", 5)
         ),
         "read_file_snippet": lambda a: fl_tools.read_file_snippet(
-            corpus, a["path"], a.get("start", 1), a.get("end")
+            corpus, a["path"], a.get("start_line", 1), a.get("end_line")
         ),
         "run_safe_check": lambda a: fl_tools.run_safe_check(corpus, a["name"]),
     }
@@ -217,13 +221,43 @@ def make_client():
         return OpenAI(api_key=api_key)
     return OpenAI()
 
+
+def _elapsed_ms(started: float) -> float:
+    """Wall-clock time since ``started``, in milliseconds."""
+    return round((time.perf_counter() - started) * 1000, 3)
+
+
+def _step_stats(
+    usage: Any = None, latency_ms: float | None = None
+) -> dict[str, Any]:
+    """Token counts and latency attached to every traced step.
+
+    OpenAI-compatible clients expose usage as an object; tolerate dicts too
+    so fake clients and alternative providers behave the same way. Missing
+    usage stays ``None`` rather than being coerced to zero.
+    """
+    if isinstance(usage, dict):
+        def value(name: str) -> Any:
+            return usage.get(name)
+    else:
+        def value(name: str) -> Any:
+            return getattr(usage, name, None)
+
+    return {
+        "prompt_tokens": value("prompt_tokens"),
+        "completion_tokens": value("completion_tokens"),
+        "total_tokens": value("total_tokens"),
+        "latency_ms": latency_ms,
+    }
+
+
 ## Agent Loop
 def run_agent(
     question: str,
     *,
     client=None,
     model: str | None = None,
-    max_steps: int = 6,
+    max_steps: int = 8,
     tools: dict | None = None,
     trace_dir: str | None = "traces",
     corpus: pathlib.Path = DEFAULT_CORPUS,
@@ -239,19 +273,26 @@ def run_agent(
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
     ]
-    trace.log("start", question=question, model=model, max_steps=max_steps)
+    step_stats = _step_stats()
+    trace.log(
+        "start", question=question, model=model, max_steps=max_steps, **step_stats
+    )
 
     calls: list[dict] = []
     retrieved: set[str] = set()
 
     for step in range(1, max_steps + 1):
+        started = time.perf_counter()
         try:
             resp = client.chat.completions.create(
                 model=model, messages=messages, tools=TOOL_SCHEMAS, temperature=0
             )
         except Exception as exc:  # noqa: BLE001 - surface the failure, keep the trace
             message = f"{type(exc).__name__}: {exc}"
-            trace.log("error", step=step, error=message)
+            trace.log(
+                "error", step=step, error=message,
+                **_step_stats(latency_ms=_elapsed_ms(started)),
+            )
             return AgentResult(
                 answer=(
                     "Agent error: the model call failed before a grounded "
@@ -263,12 +304,13 @@ def run_agent(
                 retrieved=retrieved,
                 trace_path=str(trace.path) if trace.path else None,
             )
+        step_stats = _step_stats(getattr(resp, "usage", None), _elapsed_ms(started))
         msg = resp.choices[0].message
 
         if not msg.tool_calls:
             answer = msg.content or ""
             cited = set(CITATION_RE.findall(answer))
-            trace.log("final", step=step, answer=answer)
+            trace.log("final", step=step, answer=answer, **step_stats)
             return AgentResult(
                 answer=answer, stopped_reason="final", steps=step, tool_calls=calls,
                 retrieved=retrieved, cited=cited,
@@ -293,11 +335,12 @@ def run_agent(
             calls.append({"step": step, "name": c.function.name,
                           "arguments": c.function.arguments, "ok": ok})
             trace.log("tool_call", step=step, name=c.function.name,
-                      arguments=c.function.arguments, ok=ok, result_preview=text[:300])
+                      arguments=c.function.arguments, ok=ok, result_preview=text[:300],
+                      **step_stats)
             messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
 
     answer = "Insufficient evidence: the step limit was reached before a grounded answer was found."
-    trace.log("max_steps", answer=answer)
+    trace.log("max_steps", answer=answer, **step_stats)
     return AgentResult(
         answer=answer, stopped_reason="max_steps", steps=max_steps, tool_calls=calls,
         retrieved=retrieved, trace_path=str(trace.path) if trace.path else None,
@@ -314,7 +357,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Ask the Faultline agent a question.")
     ap.add_argument("question")
     ap.add_argument("--model")
-    ap.add_argument("--max-steps", type=int, default=6)
+    ap.add_argument("--max-steps", type=int, default=8)
     ap.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     ap.add_argument("--db", type=pathlib.Path, default=DEFAULT_DB)
     args = ap.parse_args()
