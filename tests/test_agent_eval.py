@@ -1,16 +1,20 @@
 """Tests for the agent-level evaluation harness."""
 
+import hashlib
+import inspect
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from faultline import agent
+from faultline import agent, agent_eval
 from faultline.agent import AgentResult
 from faultline.agent_eval import (
     JudgeVerdict,
+    append_run_log,
     check_key_facts,
     check_must_cite,
     check_must_not_cite,
@@ -18,9 +22,13 @@ from faultline.agent_eval import (
     check_must_refuse,
     check_tools,
     evaluate_agent,
+    evaluate_replay,
     failure_reasons,
     format_agent_summary,
+    format_agent_markdown,
+    load_replay_report,
     make_agent_runner,
+    make_cached_judge,
     make_llm_judge,
     score_case,
     write_agent_report,
@@ -128,18 +136,27 @@ class MustCiteTest(unittest.TestCase):
             {"docs/a.md#fix"}, ["docs/a.md#fix"]
         )
         self.assertTrue(check["passed"])
+        self.assertEqual(check["matched"], 1)
+        self.assertEqual(check["total"], 1)
+        self.assertEqual(check["recall"], 1.0)
 
     def test_path_only_target_matches_any_anchor(self):
         check = check_must_cite({"docs/a.md#symptom"}, ["docs/a.md"])
         self.assertTrue(check["passed"])
+        self.assertEqual(check["recall"], 1.0)
 
     def test_missing_target_is_reported(self):
         check = check_must_cite({"docs/a.md#symptom"}, ["docs/a.md#fix"])
         self.assertFalse(check["passed"])
         self.assertEqual(check["missing"], ["docs/a.md#fix"])
+        self.assertEqual(check["matched"], 0)
+        self.assertEqual(check["total"], 1)
+        self.assertEqual(check["recall"], 0.0)
 
     def test_absent_targets_pass(self):
-        self.assertTrue(check_must_cite(set(), [])["passed"])
+        check = check_must_cite(set(), [])
+        self.assertTrue(check["passed"])
+        self.assertIsNone(check["recall"])
 
 
 class MustNotCiteTest(unittest.TestCase):
@@ -488,6 +505,274 @@ class ReportingTest(unittest.TestCase):
         self.assertEqual(loaded["results"][0]["case_id"], "ok")
 
 
+class CitationValidityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db = Path(cls.tmp.name) / "index.db"
+        build_index(CORPUS, cls.db)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_scores_valid_and_invalid_citations_per_case(self):
+        case = make_case(must_cite=["docs/runbooks/encoding.md#fix"])
+        result = make_result(
+            answer="see docs/runbooks/encoding.md#fix and docs/runbooks/encoding.md#nope and notes/missing.md#x",
+            cited={"docs/runbooks/encoding.md#fix", "docs/runbooks/encoding.md#nope", "notes/missing.md#x"},
+        )
+        row = score_case(case, result, corpus=CORPUS, db_path=self.db)
+        cv = row["citation_validity"]
+        self.assertEqual(cv["valid"], 1)
+        self.assertEqual(cv["invalid"], 2)
+        self.assertEqual(cv["total"], 3)
+        self.assertAlmostEqual(cv["rate"], 1 / 3, places=3)
+        by_citation = {item["citation"]: item for item in cv["items"]}
+        self.assertTrue(by_citation["docs/runbooks/encoding.md#fix"]["valid"])
+        self.assertFalse(by_citation["docs/runbooks/encoding.md#nope"]["anchor_exists"])
+        self.assertFalse(by_citation["notes/missing.md#x"]["file_exists"])
+
+    def test_aggregate_reports_overall_citation_validity_rate(self):
+        cases = [
+            make_case("a", must_cite=["docs/runbooks/encoding.md#fix"]),
+            make_case("b", must_cite=[]),
+        ]
+        run = runner_map({
+            "a": make_result(cited={"docs/runbooks/encoding.md#fix", "docs/runbooks/encoding.md#nope"}),
+            "b": make_result(cited={"docs/runbooks/db-locked.md#symptom"}),
+        })
+        report = evaluate_agent(cases, runner=run, corpus=CORPUS, db_path=self.db)
+        cv = report["citation_validity"]
+        self.assertEqual(cv["valid"], 2)
+        self.assertEqual(cv["invalid"], 1)
+        self.assertEqual(cv["total"], 3)
+        self.assertAlmostEqual(cv["rate"], 2 / 3, places=3)
+
+
+class MustCiteRecallAggregateTest(unittest.TestCase):
+    def test_reports_must_cite_recall_while_keeping_binary_check(self):
+        cases = [
+            make_case("a", must_cite=["docs/a.md#one", "docs/a.md#two"]),
+            make_case("b", must_cite=["docs/b.md#one"]),
+        ]
+        run = runner_map({
+            "a": make_result(cited={"docs/a.md#one"}),  # 1/2
+            "b": make_result(cited=set()),              # 0/1
+        })
+        report = evaluate_agent(cases, runner=run)
+        self.assertEqual(report["must_cite_recall"]["matched"], 1)
+        self.assertEqual(report["must_cite_recall"]["total"], 3)
+        self.assertAlmostEqual(report["must_cite_recall"]["rate"], 1 / 3, places=3)
+        # binary check still fails when any required target is missing
+        self.assertFalse(report["results"][0]["checks"]["must_cite"]["passed"])
+        self.assertEqual(report["results"][0]["checks"]["must_cite"]["missing"], ["docs/a.md#two"])
+
+
+class AggregatesTest(unittest.TestCase):
+    def test_reports_refusal_steps_tokens_and_cost(self):
+        cases = [
+            make_case("r1", must_refuse=True),
+            make_case("r2", must_refuse=True),
+            make_case("n1", must_refuse=False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            t1 = Path(tmp) / "t1.jsonl"
+            t2 = Path(tmp) / "t2.jsonl"
+            t1.write_text(
+                json.dumps({"event": "tool_call", "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}) + "\n"
+                + json.dumps({"event": "final", "prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}) + "\n",
+                encoding="utf-8",
+            )
+            t2.write_text(
+                json.dumps({"event": "final", "prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24}) + "\n",
+                encoding="utf-8",
+            )
+            run = runner_map({
+                "r1": make_result(answer="Insufficient evidence.", stopped="final", steps=2),
+                "r2": make_result(answer="Sure, here you go.", stopped="final", steps=4),
+                "n1": make_result(answer="ok", stopped="final", steps=1),
+            })
+            # attach trace paths
+            def runner(case):
+                r = run(case)
+                if case["id"] == "r1":
+                    r.trace_path = str(t1)
+                if case["id"] == "r2":
+                    r.trace_path = str(t2)
+                return r
+
+            report = evaluate_agent(
+                cases,
+                runner=runner,
+                model="test-model",
+                prices={"test-model": {"input_per_1m": 1.0, "output_per_1m": 2.0}},
+            )
+
+        self.assertEqual(report["refusal_rate"]["detected"], 1)
+        self.assertEqual(report["refusal_rate"]["required"], 2)
+        self.assertAlmostEqual(report["refusal_rate"]["rate"], 0.5, places=3)
+        self.assertAlmostEqual(report["step_stats"]["mean"], 7 / 3, places=3)
+        self.assertEqual(report["step_stats"]["median"], 2)
+        self.assertEqual(report["token_usage"]["prompt_tokens"], 35)
+        self.assertEqual(report["token_usage"]["completion_tokens"], 7)
+        self.assertEqual(report["token_usage"]["total_tokens"], 42)
+        # cost: (35/1e6)*1.0 + (7/1e6)*2.0 = 0.000049
+        self.assertAlmostEqual(report["estimated_cost_usd"], 0.000049, places=8)
+
+    def test_cost_is_null_when_price_unknown(self):
+        run = runner_map({"a": make_result(answer="ok")})
+        report = evaluate_agent([make_case("a")], runner=run, model="unknown-model", prices={})
+        self.assertIsNone(report["estimated_cost_usd"])
+        self.assertIsNone(report["token_usage"]["total_tokens"])
+
+
+class JudgeCacheTest(unittest.TestCase):
+    def test_caches_judge_results_on_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "judge_cache.json"
+            calls = []
+
+            def judge(case, answer):
+                calls.append((case["id"], answer))
+                return JudgeVerdict(True, "ok")
+
+            cached = make_cached_judge(judge, "judge-model", cache_path)
+            case = make_case("c1", judge_rubric="be good")
+            first = cached(case, "answer")
+            second = cached(case, "answer")
+            self.assertTrue(first.passed)
+            self.assertTrue(second.passed)
+            self.assertEqual(len(calls), 1)
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(data), 1)
+            # key is stable hash over case id/answer/rubric/model
+            key = next(iter(data))
+            self.assertEqual(len(key), 64)
+            self.assertTrue(data[key]["passed"])
+
+            # different answer => different key
+            cached(case, "other answer")
+            self.assertEqual(len(calls), 2)
+            data2 = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(data2), 2)
+
+
+class MarkdownSummaryTest(unittest.TestCase):
+    def test_writes_markdown_next_to_json(self):
+        cases = [make_case("a", must_cite=["docs/a.md#x"])]
+        run = runner_map({"a": make_result(answer="see docs/a.md#x", cited={"docs/a.md#x"})})
+        report = evaluate_agent(cases, runner=run, split="dev", model="m")
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = Path(tmp) / "reports" / "agent-dev.json"
+            md_path = write_agent_report(report, json_path)
+            self.assertEqual(md_path, json_path.with_suffix(".md"))
+            self.assertTrue(json_path.exists())
+            self.assertTrue(md_path.exists())
+            md = md_path.read_text(encoding="utf-8")
+            self.assertIn("# Faultline agent eval (dev)", md)
+            self.assertIn("must_cite recall", md.lower())
+            self.assertIn("Citation validity", md)
+            self.assertIn("Estimated cost USD", md)
+
+
+class ReplayModeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db = Path(cls.tmp.name) / "index.db"
+        build_index(CORPUS, cls.db)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_replay_scores_recorded_report_without_llm_calls(self):
+        cases = [
+            make_case("ok", must_cite=["docs/runbooks/encoding.md#fix"], key_facts=[["cp1252"]]),
+            make_case("bad", must_cite=["docs/runbooks/encoding.md#fix"], key_facts=[["cp1252"]]),
+        ]
+        recorded = {
+            "split": "dev",
+            "max_steps": 8,
+            "model": "recorded-model",
+            "results": [
+                {
+                    "case_id": "ok",
+                    "answer": "Patch reader.py to retry as cp1252. docs/runbooks/encoding.md#fix",
+                    "cited": ["docs/runbooks/encoding.md#fix"],
+                    "stopped_reason": "final",
+                    "steps": 2,
+                    "tools_called": ["search_docs"],
+                    "tool_calls": [{"step": 1, "name": "search_docs", "arguments": "{}", "ok": True}],
+                    "token_usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                },
+                {
+                    "case_id": "bad",
+                    "answer": "I don't know.",
+                    "cited": [],
+                    "stopped_reason": "final",
+                    "steps": 1,
+                    "tools_called": [],
+                    "tool_calls": [],
+                    "token_usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+                },
+            ],
+        }
+        report = evaluate_replay(
+            recorded,
+            cases,
+            corpus=CORPUS,
+            db_path=self.db,
+            prices={"recorded-model": {"input_per_1m": 1.0, "output_per_1m": 2.0}},
+        )
+        self.assertEqual(report["cases"], 2)
+        self.assertEqual(report["model"], "recorded-model")
+        self.assertEqual(report["passed"], 1)
+        self.assertEqual(report["results"][0]["case_id"], "ok")
+        self.assertTrue(report["results"][0]["checks"]["must_cite"]["passed"])
+        self.assertFalse(report["results"][1]["passed"])
+        # no live runner/judge used; metrics still computed
+        self.assertEqual(report["token_usage"]["total_tokens"], 19)
+        self.assertIsNotNone(report["estimated_cost_usd"])
+        self.assertIn("citation_validity", report["results"][0])
+
+    def test_replay_cli_flag_loads_report_and_writes_outputs(self):
+        cases = [make_case("ok", must_cite=[])]
+        recorded = {
+            "split": "dev",
+            "max_steps": 6,
+            "model": "m",
+            "results": [
+                {
+                    "case_id": "ok",
+                    "answer": "Insufficient evidence.",
+                    "cited": [],
+                    "stopped_reason": "final",
+                    "steps": 1,
+                    "tools_called": [],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            replay_path = Path(tmp) / "old.json"
+            out_path = Path(tmp) / "replay.json"
+            replay_path.write_text(json.dumps(recorded), encoding="utf-8")
+            # patch load_cases to avoid depending on real cases/paths
+            with (
+                mock.patch("faultline.agent_eval.load_cases", return_value=cases),
+                mock.patch("faultline.agent_eval.append_run_log", return_value={}),
+            ):
+                from faultline.agent_eval import main
+                rc = main(["--replay", str(replay_path), "--cases", tmp, "--split", "dev", "--json", str(out_path), "--no-judge", "--corpus", str(CORPUS), "--db", str(self.db)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_path.exists())
+            self.assertTrue(out_path.with_suffix('.md').exists())
+            saved = json.loads(out_path.read_text(encoding='utf-8'))
+            self.assertEqual(saved['cases'], 1)
+
+
+
 # -- LLM judge -------------------------------------------------------------
 
 
@@ -601,6 +886,114 @@ class RealRunAgentTest(unittest.TestCase):
         row = report["results"][0]
         self.assertFalse(row["passed"])
         self.assertFalse(row["checks"]["must_not_cite"]["passed"])
+
+
+class DefaultMaxStepsTest(unittest.TestCase):
+    def test_cli_default_is_eight(self):
+        with (
+            mock.patch.object(agent_eval, "configure_console"),
+            mock.patch.object(agent_eval, "load_cases", return_value=[]),
+            mock.patch.object(agent_eval, "make_client", return_value=object()),
+            mock.patch.object(agent_eval, "evaluate_agent",
+                              return_value={"pass_rate": 0.0, "split": "dev"}) as evaluate,
+            mock.patch.object(agent_eval, "format_agent_summary", return_value=""),
+            mock.patch.object(agent_eval, "append_run_log", return_value={}),
+            mock.patch("builtins.print"),
+        ):
+            agent_eval.main([])
+        self.assertEqual(evaluate.call_args.kwargs["max_steps"], 8)
+
+    def test_function_defaults_are_eight(self):
+        self.assertEqual(
+            inspect.signature(agent_eval.evaluate_agent).parameters["max_steps"].default,
+            8,
+        )
+        self.assertEqual(
+            inspect.signature(agent_eval.make_agent_runner).parameters["max_steps"].default,
+            8,
+        )
+
+
+class RunLogTest(unittest.TestCase):
+    def test_appends_required_fields_without_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "reports" / "runs.jsonl"
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "FAULTLINE_API_KEY=sk-env-super-secret\n"
+                "FAULTLINE_BASE_URL=https://user:sk-url-secret@api.example.com/v1?api_key=sk-query-secret\n"
+                "OPENAI_API_KEY=sk-openai-super-secret\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                agent.load_dotenv(str(env_path))
+                with (
+                    mock.patch.object(agent_eval.subprocess, "run",
+                                      return_value=SimpleNamespace(
+                                          returncode=0, stdout="deadbeef\n", stderr=""
+                                      )),
+                    mock.patch.object(agent_eval.uuid, "uuid4",
+                                      return_value=SimpleNamespace(hex="run-123")),
+                    mock.patch.object(agent_eval, "datetime") as dt,
+                ):
+                    dt.now.return_value = SimpleNamespace(
+                        isoformat=lambda: "2026-12-15T00:00:00+00:00"
+                    )
+                    row = append_run_log(
+                        model="gpt-test",
+                        max_steps=8,
+                        split="dev",
+                        pass_rate=0.25,
+                        report_path=Path("reports/agent-dev.json"),
+                        log_path=log_path,
+                    )
+
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            saved = json.loads(lines[0])
+            self.assertEqual(
+                set(saved),
+                {
+                    "run_id", "timestamp_utc", "git_commit", "model",
+                    "base_url_host", "max_steps", "temperature",
+                    "system_prompt_sha256", "split", "pass_rate", "report_path",
+                },
+            )
+            self.assertEqual(saved["run_id"], "run-123")
+            self.assertEqual(saved["timestamp_utc"], "2026-12-15T00:00:00+00:00")
+            self.assertEqual(saved["git_commit"], "deadbeef")
+            self.assertEqual(saved["model"], "gpt-test")
+            self.assertEqual(saved["base_url_host"], "api.example.com")
+            self.assertEqual(saved["max_steps"], 8)
+            self.assertEqual(saved["temperature"], 0)
+            self.assertEqual(
+                saved["system_prompt_sha256"],
+                hashlib.sha256(agent.SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+            )
+            self.assertEqual(saved["split"], "dev")
+            self.assertEqual(saved["pass_rate"], 0.25)
+            expected_path = str(Path("reports/agent-dev.json"))
+            self.assertEqual(saved["report_path"], expected_path)
+            self.assertEqual(row, saved)
+
+            raw = log_path.read_text(encoding="utf-8")
+            for secret in (
+                "sk-env-super-secret", "sk-url-secret", "sk-query-secret",
+                "sk-openai-super-secret", "api_key=", "FAULTLINE_API_KEY",
+                "OPENAI_API_KEY", "user:sk-url-secret",
+            ):
+                self.assertNotIn(secret, raw)
+
+    def test_git_commit_is_null_when_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "runs.jsonl"
+            with mock.patch.object(agent_eval.subprocess, "run", side_effect=OSError("no git")):
+                row = append_run_log(
+                    model="m", max_steps=8, split="dev", pass_rate=None,
+                    log_path=log_path,
+                )
+            self.assertIsNone(row["git_commit"])
+            self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 1)
 
 
 if __name__ == "__main__":

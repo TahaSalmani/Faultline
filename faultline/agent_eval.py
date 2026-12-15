@@ -1,18 +1,102 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
+import os
 import re
+import sqlite3
+import statistics
+import subprocess
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
-from .agent import AgentResult, configure_console, default_model, make_client, run_agent
+from .agent import (
+    SYSTEM_PROMPT,
+    AgentResult,
+    configure_console,
+    default_model,
+    make_client,
+    run_agent,
+)
 from .evallib import load_cases
 
 DEFAULT_CASES = Path("evals")
 DEFAULT_CORPUS = Path("corpus")
 DEFAULT_DB = Path(".faultline/index.db")
+DEFAULT_PRICES = Path("model_prices.json")
+DEFAULT_JUDGE_CACHE = Path(".faultline/judge_cache.json")
+DEFAULT_RUN_LOG = Path("reports/runs.jsonl")
+AGENT_TEMPERATURE = 0
+
+
+def _git_commit() -> str | None:
+    """Return HEAD, or None when git is unavailable/not a repository."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip() or None
+
+
+def _base_url_host() -> str | None:
+    """Return only the host from the configured OpenAI-compatible base URL."""
+    raw = os.environ.get("FAULTLINE_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+    if not raw:
+        return None
+    try:
+        return urlparse(raw.strip().strip('"').strip("'")).hostname
+    except ValueError:
+        return None
+
+
+def append_run_log(
+    *,
+    model: str | None,
+    max_steps: int | None,
+    split: str,
+    pass_rate: Any,
+    report_path: Path | None = None,
+    log_path: Path | None = None,
+) -> dict:
+    """Append one safe JSON line describing an eval run.
+
+    Only the base URL *host* is recorded. API keys, full URLs, and ``.env``
+    contents are never written to the run log.
+    """
+    row = {
+        "run_id": uuid.uuid4().hex,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": _git_commit(),
+        "model": model,
+        "base_url_host": _base_url_host(),
+        "max_steps": max_steps,
+        "temperature": AGENT_TEMPERATURE,
+        "system_prompt_sha256": hashlib.sha256(
+            SYSTEM_PROMPT.encode("utf-8")
+        ).hexdigest(),
+        "split": split,
+        "pass_rate": pass_rate,
+        "report_path": str(report_path) if report_path is not None else None,
+    }
+    path = Path(log_path) if log_path is not None else DEFAULT_RUN_LOG
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    return row
+
 
 # Phrases that count as "the agent declined / said it lacks evidence". Only
 # consulted for cases that set must_refuse: true, so breadth is safer than
@@ -101,8 +185,11 @@ def _citation_matches(target: str, citations: set[str]) -> bool:
 
 
 def check_must_cite(cited: set[str], targets: Any) -> dict:
-    missing = [t for t in _as_list(targets) if not _citation_matches(t, cited)]
-    return {"passed": not missing, "missing": missing}
+    targets_list = _as_list(targets)
+    missing = [t for t in targets_list if not _citation_matches(t, cited)]
+    matched = len(targets_list) - len(missing)
+    recall = (matched / len(targets_list)) if targets_list else None
+    return {"passed": not missing, "missing": missing, "matched": matched, "total": len(targets_list), "recall": recall}
 
 
 def check_must_not_cite(cited: set[str], targets: Any) -> dict:
@@ -223,7 +310,62 @@ def _score_rubric(case: dict, answer: str, judge: Judge | None) -> dict:
     return {"passed": passed, "reason": reason}
 
 
-def score_case(case: dict, result: AgentResult, judge: Judge | None = None) -> dict:
+def _load_chunks_by_path(db_path: Path) -> dict[str, set[str]]:
+    """Map corpus path -> anchors present in the index (for citation validity)."""
+    if not db_path.exists():
+        return {}
+    connection = sqlite3.connect(db_path)
+    try:
+        rows = connection.execute("SELECT path, anchor FROM chunks").fetchall()
+    finally:
+        connection.close()
+    by_path: dict[str, set[str]] = {}
+    for path, anchor in rows:
+        by_path.setdefault(path, set()).add(anchor)
+    return by_path
+
+
+def _citation_validity(cited: set[str], corpus: Path, index: dict[str, set[str]]) -> dict:
+    items = []
+    for citation in sorted(cited):
+        path, anchor = _split_target(citation)
+        file_exists = (corpus / path).is_file()
+        anchor_known = path in index
+        if anchor is None:
+            anchor_exists = anchor_known
+            anchor_checked = False
+        else:
+            anchor_exists = anchor in index.get(path, set())
+            anchor_checked = True
+        valid = file_exists and anchor_exists
+        items.append(
+            {
+                "citation": citation,
+                "file_exists": file_exists,
+                "anchor_exists": anchor_exists,
+                "anchor_checked": anchor_checked,
+                "valid": valid,
+            }
+        )
+    valid_count = sum(1 for item in items if item["valid"])
+    return {
+        "valid": valid_count,
+        "invalid": len(items) - valid_count,
+        "total": len(items),
+        "rate": (valid_count / len(items)) if items else None,
+        "items": items,
+    }
+
+
+def score_case(
+    case: dict,
+    result: AgentResult,
+    judge: Judge | None = None,
+    *,
+    corpus: Path = DEFAULT_CORPUS,
+    db_path: Path = DEFAULT_DB,
+    index: dict[str, set[str]] | None = None,
+) -> dict:
     expect = case.get("expect") or {}
     answer = result.answer or ""
     answer_norm = _norm(answer)
@@ -253,7 +395,8 @@ def score_case(case: dict, result: AgentResult, judge: Judge | None = None) -> d
         ),
         "judge_rubric": _score_rubric(case, answer, judge),
     }
-    return {
+    citation_index = index if index is not None else _load_chunks_by_path(db_path)
+    row = {
         "case_id": case.get("id", "?"),
         "kind": case.get("kind", "unknown"),
         "title": case.get("title", ""),
@@ -265,7 +408,9 @@ def score_case(case: dict, result: AgentResult, judge: Judge | None = None) -> d
         "unsupported_citations": sorted(result.unsupported_citations),
         "answer": answer,
         "checks": checks,
+        "citation_validity": _citation_validity(result.cited, corpus, citation_index),
     }
+    return row
 
 
 def _runner_error_row(case: dict, exc: Exception) -> dict:
@@ -290,7 +435,127 @@ def _runner_error_row(case: dict, exc: Exception) -> dict:
         "unsupported_citations": [],
         "answer": "",
         "checks": checks,
+        "citation_validity": {"valid": 0, "invalid": 0, "total": 0, "rate": None, "items": []},
+        "token_usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+        "estimated_cost_usd": None,
     }
+
+
+def _token_usage_from_trace(trace_path: str | None) -> dict:
+    """Sum token counts from a trace JSONL file. Missing counts stay None."""
+    totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    seen = set()
+    if not trace_path:
+        return {k: None for k in totals}
+    path = Path(trace_path)
+    if not path.exists():
+        return {k: None for k in totals}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        for key in totals:
+            value = row.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                totals[key] += int(value)
+                seen.add(key)
+    return {k: (totals[k] if k in seen else None) for k in totals}
+
+
+def _load_price_table(path: Path | None) -> dict:
+    if path is None or not Path(path).exists():
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _estimate_cost_usd(token_usage: dict, model: str | None, prices: dict) -> float | None:
+    if not model or not isinstance(prices, dict):
+        return None
+    entry = prices.get(model)
+    if not isinstance(entry, dict):
+        return None
+    in_rate = entry.get("input_per_1m", entry.get("prompt_per_1m"))
+    out_rate = entry.get("output_per_1m", entry.get("completion_per_1m"))
+    if not isinstance(in_rate, (int, float)) or not isinstance(out_rate, (int, float)):
+        return None
+    prompt = token_usage.get("prompt_tokens")
+    completion = token_usage.get("completion_tokens")
+    if not isinstance(prompt, (int, float)) or not isinstance(completion, (int, float)):
+        return None
+    cost = (float(prompt) / 1_000_000) * float(in_rate) + (
+        float(completion) / 1_000_000
+    ) * float(out_rate)
+    return round(cost, 8)
+
+
+def _judge_cache_key(case: dict, answer: str, model: str) -> str:
+    payload = {
+        "case_id": case.get("id", ""),
+        "answer": answer or "",
+        "rubric": ((case.get("expect") or {}).get("judge_rubric") or ""),
+        "judge_model": model,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _load_judge_cache(path: Path | None) -> dict:
+    if path is None or not Path(path).exists():
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_judge_cache(path: Path | None, cache: dict) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(cache, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
+def make_cached_judge(judge: Judge, model: str, cache_path: Path | None = None) -> Judge:
+    """Wrap a judge callable with a disk cache keyed by case/answer/rubric/model."""
+    cache = _load_judge_cache(cache_path)
+
+    def cached(case: dict, answer: str) -> JudgeVerdict | bool | None:
+        expect = case.get("expect") or {}
+        rubric = expect.get("judge_rubric")
+        if not rubric:
+            return JudgeVerdict(None, "no judge_rubric")
+        key = _judge_cache_key(case, answer, model)
+        if key in cache:
+            item = cache[key]
+            if isinstance(item, dict):
+                passed = item.get("passed")
+                if passed is True or passed is False or passed is None:
+                    return JudgeVerdict(passed, str(item.get("reason", "")))
+        verdict = judge(case, answer)
+        if isinstance(verdict, JudgeVerdict):
+            passed, reason = verdict.passed, verdict.reason
+        elif isinstance(verdict, bool) or verdict is None:
+            passed, reason = verdict, ""
+        else:
+            passed, reason = None, f"unsupported judge verdict: {verdict!r}"
+        # Cache only concrete verdicts; don't pin transient judge errors.
+        if passed is True or passed is False:
+            cache[key] = {"passed": passed, "reason": reason}
+            _save_judge_cache(cache_path, cache)
+        return JudgeVerdict(passed, reason)
+
+    return cached
 
 
 def evaluate_agent(
@@ -299,12 +564,14 @@ def evaluate_agent(
     runner: Runner | None = None,
     judge: Judge | None = None,
     split: str = "custom",
-    max_steps: int | None = None,
+    max_steps: int | None = 8,
     client: Any = None,
     corpus: Path = DEFAULT_CORPUS,
     db_path: Path = DEFAULT_DB,
     model: str | None = None,
     trace_dir: str | None = None,
+    prices: dict | None = None,
+    price_path: Path | None = None,
 ) -> dict:
 
     if runner is None:
@@ -313,10 +580,12 @@ def evaluate_agent(
             corpus=corpus,
             db_path=db_path,
             model=model,
-            max_steps=max_steps if max_steps is not None else 6,
+            max_steps=max_steps if max_steps is not None else 8,
             trace_dir=trace_dir,
         )
 
+    index = _load_chunks_by_path(db_path)
+    price_table = prices if prices is not None else _load_price_table(price_path)
     rows: list[dict] = []
     for case in cases:
         try:
@@ -324,17 +593,48 @@ def evaluate_agent(
         except Exception as exc:  # noqa: BLE001 - one bad run must not abort the suite
             rows.append(_runner_error_row(case, exc))
             continue
-        rows.append(score_case(case, result, judge))
+        row = score_case(case, result, judge, corpus=corpus, db_path=db_path, index=index)
+        token_usage = _token_usage_from_trace(getattr(result, "trace_path", None))
+        row["token_usage"] = token_usage
+        row["estimated_cost_usd"] = _estimate_cost_usd(token_usage, model, price_table)
+        rows.append(row)
 
-    return _aggregate(rows, split, max_steps)
+    return _aggregate(rows, split, max_steps, model=model, price_path=price_path)
 
 
-def _aggregate(rows: list[dict], split: str, max_steps: int | None) -> dict:
+def _mean(values: list[float]) -> float | None:
+    return round(statistics.mean(values), 3) if values else None
+
+
+def _median(values: list[float]) -> float | None:
+    return round(statistics.median(values), 3) if values else None
+
+
+def _aggregate(
+    rows: list[dict],
+    split: str,
+    max_steps: int | None,
+    *,
+    model: str | None = None,
+    price_path: Path | None = None,
+) -> dict:
     total = len(rows)
     passed = sum(1 for row in rows if row["passed"])
 
     by_kind: dict[str, dict] = {}
     checks: dict[str, dict] = {}
+    cite_valid = 0
+    cite_invalid = 0
+    must_cite_matched = 0
+    must_cite_total = 0
+    refusal_evaluated = 0
+    refusal_detected = 0
+    steps: list[float] = []
+    token_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    token_seen = set()
+    cost_values: list[float] = []
+    cost_known = False
+
     for row in rows:
         bucket = by_kind.setdefault(row["kind"], {"cases": 0, "passed": 0})
         bucket["cases"] += 1
@@ -347,6 +647,36 @@ def _aggregate(rows: list[dict], split: str, max_steps: int | None) -> dict:
             if check["passed"] is False:
                 summary["failed"] += 1
 
+        validity = row.get("citation_validity") or {}
+        cite_valid += int(validity.get("valid", 0) or 0)
+        cite_invalid += int(validity.get("invalid", 0) or 0)
+
+        must_cite = (row.get("checks") or {}).get("must_cite") or {}
+        if isinstance(must_cite.get("total"), int):
+            must_cite_total += must_cite["total"]
+            must_cite_matched += int(must_cite.get("matched", 0) or 0)
+
+        refusal = (row.get("checks") or {}).get("must_refuse") or {}
+        if refusal.get("required"):
+            refusal_evaluated += 1
+            if refusal.get("detected"):
+                refusal_detected += 1
+
+        if isinstance(row.get("steps"), (int, float)):
+            steps.append(float(row["steps"]))
+
+        usage = row.get("token_usage") or {}
+        for key in token_totals:
+            value = usage.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                token_totals[key] += int(value)
+                token_seen.add(key)
+
+        cost = row.get("estimated_cost_usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            cost_values.append(float(cost))
+            cost_known = True
+
     for bucket in by_kind.values():
         bucket["pass_rate"] = round(bucket["passed"] / bucket["cases"], 3)
     for summary in checks.values():
@@ -356,17 +686,43 @@ def _aggregate(rows: list[dict], split: str, max_steps: int | None) -> dict:
             else None
         )
 
-    return {
+    citation_total = cite_valid + cite_invalid
+    report = {
         "split": split,
         "cases": total,
         "passed": passed,
         "pass_rate": round(passed / total, 3) if total else 0.0,
         "max_steps": max_steps,
+        "model": model,
+        "price_table": str(price_path) if price_path else None,
         "by_kind": by_kind,
         "checks": checks,
+        "citation_validity": {
+            "valid": cite_valid,
+            "invalid": cite_invalid,
+            "total": citation_total,
+            "rate": round(cite_valid / citation_total, 3) if citation_total else None,
+        },
+        "must_cite_recall": {
+            "matched": must_cite_matched,
+            "total": must_cite_total,
+            "rate": round(must_cite_matched / must_cite_total, 3) if must_cite_total else None,
+        },
+        "refusal_rate": {
+            "detected": refusal_detected,
+            "required": refusal_evaluated,
+            "rate": round(refusal_detected / refusal_evaluated, 3) if refusal_evaluated else None,
+        },
+        "step_stats": {
+            "mean": _mean(steps),
+            "median": _median(steps),
+        },
+        "token_usage": {k: (token_totals[k] if k in token_seen else None) for k in token_totals},
+        "estimated_cost_usd": round(sum(cost_values), 8) if cost_known else None,
         "results": rows,
         "failures": [row for row in rows if not row["passed"]],
     }
+    return report
 
 
 
@@ -376,7 +732,7 @@ def make_agent_runner(
     corpus: Path = DEFAULT_CORPUS,
     db_path: Path = DEFAULT_DB,
     model: str | None = None,
-    max_steps: int = 6,
+    max_steps: int = 8,
     trace_dir: str | None = None,
 ) -> Runner:
     def runner(case: dict) -> AgentResult:
@@ -412,9 +768,83 @@ def format_agent_summary(report: dict) -> str:
             )
         else:
             lines.append(f"  {name:<18} not evaluated")
+    cv = report.get("citation_validity") or {}
+    if cv.get("total") is not None:
+        lines.append(
+            f"citation validity: valid={cv.get('valid', 0)}/{cv.get('total', 0)} "
+            f"invalid={cv.get('invalid', 0)} rate={cv.get('rate')}"
+        )
+    mcr = report.get("must_cite_recall") or {}
+    lines.append(
+        f"must_cite recall: {mcr.get('matched', 0)}/{mcr.get('total', 0)} rate={mcr.get('rate')}"
+    )
+    rr = report.get("refusal_rate") or {}
+    lines.append(
+        f"refusal rate: {rr.get('detected', 0)}/{rr.get('required', 0)} rate={rr.get('rate')}"
+    )
+    steps = report.get("step_stats") or {}
+    lines.append(f"steps: mean={steps.get('mean')} median={steps.get('median')}")
+    usage = report.get("token_usage") or {}
+    lines.append(
+        "tokens: "
+        f"prompt={usage.get('prompt_tokens')} "
+        f"completion={usage.get('completion_tokens')} "
+        f"total={usage.get('total_tokens')}"
+    )
+    lines.append(f"estimated_cost_usd: {report.get('estimated_cost_usd')}")
     for row in report["failures"]:
         lines.append(f"FAIL {row['case_id']} ({row['kind']}): {failure_reasons(row)}")
     return "\n".join(lines)
+
+
+def format_agent_markdown(report: dict) -> str:
+    lines = [
+        f"# Faultline agent eval ({report.get('split', 'custom')})",
+        "",
+        "## Summary",
+        "",
+        f"- Cases: {report.get('cases', 0)}",
+        f"- Passed: {report.get('passed', 0)} ({report.get('pass_rate', 0.0):.2f})",
+        f"- Model: {report.get('model')}",
+        f"- Max steps: {report.get('max_steps')}",
+        f"- Citation validity: {((report.get('citation_validity') or {}).get('valid', 0))}/"
+        f"{((report.get('citation_validity') or {}).get('total', 0))} "
+        f"(rate={((report.get('citation_validity') or {}).get('rate'))})",
+        f"- must_cite recall: {((report.get('must_cite_recall') or {}).get('matched', 0))}/"
+        f"{((report.get('must_cite_recall') or {}).get('total', 0))} "
+        f"(rate={((report.get('must_cite_recall') or {}).get('rate'))})",
+        f"- Refusal rate: {((report.get('refusal_rate') or {}).get('detected', 0))}/"
+        f"{((report.get('refusal_rate') or {}).get('required', 0))} "
+        f"(rate={((report.get('refusal_rate') or {}).get('rate'))})",
+        f"- Steps: mean={((report.get('step_stats') or {}).get('mean'))} "
+        f"median={((report.get('step_stats') or {}).get('median'))}",
+        f"- Tokens: prompt={((report.get('token_usage') or {}).get('prompt_tokens'))} "
+        f"completion={((report.get('token_usage') or {}).get('completion_tokens'))} "
+        f"total={((report.get('token_usage') or {}).get('total_tokens'))}",
+        f"- Estimated cost USD: {report.get('estimated_cost_usd')}",
+        "",
+        "## Checks",
+        "",
+        "| check | evaluated | failed | pass_rate |",
+        "|---|---:|---:|---:|",
+    ]
+    for name, check in sorted((report.get("checks") or {}).items()):
+        lines.append(
+            f"| {name} | {check.get('evaluated', 0)} | {check.get('failed', 0)} | {check.get('pass_rate')} |"
+        )
+    lines.extend(["", "## By kind", "", "| kind | n | passed | pass_rate |", "|---|---:|---:|---:|"])
+    for kind, bucket in sorted((report.get("by_kind") or {}).items()):
+        lines.append(
+            f"| {kind} | {bucket.get('cases', 0)} | {bucket.get('passed', 0)} | {bucket.get('pass_rate')} |"
+        )
+    lines.extend(["", "## Failures", ""])
+    failures = report.get("failures") or []
+    if not failures:
+        lines.append("- None")
+    else:
+        for row in failures:
+            lines.append(f"- `{row.get('case_id')}` ({row.get('kind')}): {failure_reasons(row)}")
+    return "\n".join(lines) + "\n" 
 
 
 def failure_reasons(row: dict) -> str:
@@ -443,11 +873,85 @@ def failure_reasons(row: dict) -> str:
     return "; ".join(reasons) or "unknown failure"
 
 
-def write_agent_report(report: dict, path: Path) -> None:
+def write_agent_report(report: dict, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
+    )
+    md_path = path.with_suffix(".md")
+    md_path.write_text(format_agent_markdown(report), encoding="utf-8")
+    return md_path
+
+
+def _result_from_row(row: dict) -> AgentResult:
+    """Reconstruct an AgentResult from a saved report row (replay mode)."""
+    cited = set(row.get("cited") or [])
+    tool_calls = row.get("tool_calls")
+    if tool_calls is None:
+        tool_calls = [
+            {"step": i + 1, "name": name, "arguments": "{}", "ok": True}
+            for i, name in enumerate(row.get("tools_called") or [])
+        ]
+    return AgentResult(
+        answer=row.get("answer") or "",
+        stopped_reason=row.get("stopped_reason", "unknown"),
+        steps=int(row.get("steps") or 0),
+        tool_calls=list(tool_calls),
+        retrieved=set(row.get("retrieved") or cited),
+        cited=cited,
+        unsupported_citations=set(row.get("unsupported_citations") or []),
+        trace_path=row.get("trace_path"),
+    )
+
+
+def load_replay_report(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def evaluate_replay(
+    report: dict,
+    cases: list[dict],
+    *,
+    judge: Judge | None = None,
+    corpus: Path = DEFAULT_CORPUS,
+    db_path: Path = DEFAULT_DB,
+    model: str | None = None,
+    price_path: Path | None = None,
+    prices: dict | None = None,
+) -> dict:
+    """Score a previously recorded report with no LLM calls."""
+    rows_by_id = {row.get("case_id"): row for row in (report.get("results") or [])}
+    index = _load_chunks_by_path(db_path)
+    price_table = prices if prices is not None else _load_price_table(price_path)
+    effective_model = model or report.get("model")
+    rows: list[dict] = []
+    for case in cases:
+        row = rows_by_id.get(case.get("id"))
+        if row is None:
+            rows.append(_runner_error_row(case, KeyError(f"case not found in replay: {case.get('id')}")))
+            continue
+        result = _result_from_row(row)
+        scored = score_case(case, result, judge, corpus=corpus, db_path=db_path, index=index)
+        # Preserve recorded tool call details/trace path when present.
+        if row.get("tool_calls") is not None:
+            scored["tool_calls"] = row.get("tool_calls")
+        if row.get("trace_path"):
+            scored["trace_path"] = row.get("trace_path")
+        token_usage = row.get("token_usage") or _token_usage_from_trace(row.get("trace_path"))
+        scored["token_usage"] = token_usage
+        scored["estimated_cost_usd"] = row.get("estimated_cost_usd")
+        if scored["estimated_cost_usd"] is None:
+            scored["estimated_cost_usd"] = _estimate_cost_usd(
+                token_usage, effective_model, price_table
+            )
+        rows.append(scored)
+    return _aggregate(
+        rows,
+        report.get("split", "replay"),
+        report.get("max_steps"),
+        model=model or report.get("model"),
+        price_path=price_path,
     )
 
 
@@ -464,9 +968,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--model")
     parser.add_argument("--judge-model")
-    parser.add_argument("--max-steps", type=int, default=6)
+    parser.add_argument("--max-steps", type=int, default=8)
     parser.add_argument("--json", type=Path, default=None)
     parser.add_argument("--trace-dir", type=Path, default=None)
+    parser.add_argument("--prices", type=Path, default=DEFAULT_PRICES,
+                        help="JSON file mapping model -> {input_per_1m, output_per_1m}")
+    parser.add_argument("--judge-cache", type=Path, default=DEFAULT_JUDGE_CACHE,
+                        help="Disk cache for judge_rubric verdicts")
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        default=None,
+        help="Score a previously recorded JSON report with no LLM calls.",
+    )
     parser.add_argument(
         "--no-judge",
         action="store_true",
@@ -476,14 +990,46 @@ def main(argv: list[str] | None = None) -> int:
 
     from .agent import load_dotenv
 
-    cases = load_cases(args.cases / args.split)
     load_dotenv()
+
+    if args.replay:
+        replay_report = load_replay_report(args.replay)
+        cases = load_cases(args.cases / args.split)
+        judge = None
+        if not args.no_judge and (replay_report.get("checks", {}).get("judge_rubric", {}).get("evaluated", 0) == 0):
+            # No judge by default in replay; only build one if explicitly desired later.
+            pass
+        report = evaluate_replay(
+            replay_report,
+            cases,
+            judge=judge,
+            corpus=args.corpus,
+            db_path=args.db,
+            model=args.model,
+            price_path=args.prices,
+        )
+        print(format_agent_summary(report))
+        if args.json:
+            md = write_agent_report(report, args.json)
+            print(f"report written to {args.json}")
+            print(f"summary written to {md}")
+        append_run_log(
+            model=args.model or report.get("model"),
+            max_steps=report.get("max_steps")
+            if report.get("max_steps") is not None
+            else args.max_steps,
+            split=report.get("split", args.split),
+            pass_rate=report.get("pass_rate"),
+            report_path=args.json,
+        )
+        return 0
+
+    cases = load_cases(args.cases / args.split)
     client = make_client()
-    judge = (
-        None
-        if args.no_judge
-        else make_llm_judge(client, args.judge_model or args.model or default_model())
-    )
+    judge = None
+    if not args.no_judge:
+        judge_model = args.judge_model or args.model or default_model()
+        judge = make_cached_judge(make_llm_judge(client, judge_model), judge_model, args.judge_cache)
     report = evaluate_agent(
         cases,
         judge=judge,
@@ -494,11 +1040,20 @@ def main(argv: list[str] | None = None) -> int:
         db_path=args.db,
         model=args.model,
         trace_dir=str(args.trace_dir) if args.trace_dir else None,
+        price_path=args.prices,
     )
     print(format_agent_summary(report))
     if args.json:
-        write_agent_report(report, args.json)
+        md = write_agent_report(report, args.json)
         print(f"report written to {args.json}")
+        print(f"summary written to {md}")
+    append_run_log(
+        model=args.model or default_model(),
+        max_steps=args.max_steps,
+        split=args.split,
+        pass_rate=report.get("pass_rate"),
+        report_path=args.json,
+    )
     return 0
 
 
