@@ -56,3 +56,37 @@ layout that root contains `docs/`, `logs/` and `repo/`, so a target reads
 - Every `must_cite` target must exist and actually state the fact.
 - `key_facts` only contain concepts the documents state.
 - One primary failure mode per case.
+
+## Reproducible commands
+
+Dev baseline (tuning only):
+
+```bash
+python -m faultline.agent_eval --split dev \
+  --prices model_prices.json \
+  --judge-cache .faultline/judge_cache.json \
+  --json reports/agent-dev-baseline.json \
+  --trace-dir traces/dev-baseline
+```
+
+Replay a recorded report (no LLM calls):
+
+```bash
+python -m faultline.agent_eval --replay reports/agent-dev-baseline.json \
+  --split dev \
+  --prices model_prices.json \
+  --json reports/agent-dev-baseline-replay.json
+```
+
+Holdout milestone (run exactly once after dev is stable):
+
+```bash
+python -m faultline.agent_eval --split holdout \
+  --prices model_prices.json \
+  --judge-cache .faultline/judge_cache.json \
+  --json reports/agent-holdout-v1.json \
+  --trace-dir traces/holdout-v1
+```
+
+Never debug/tune on holdout. Reports/traces may contain model output; never store
+API keys, full base URLs with query strings, or `.env` contents.

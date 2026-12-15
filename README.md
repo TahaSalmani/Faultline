@@ -43,5 +43,56 @@ FAULTLINE_API_KEY="sk-..."
 
 ```bash
 python -m faultline.agent "nightly ingest failed with a UnicodeDecodeError"
-python -m faultline.agent_eval --split dev --no-judge
+```
+
+## Evaluation
+
+Run evaluation from the repo root. Reports/traces may contain model output; do not
+store API keys, full base URLs with query strings, or `.env` contents in reports.
+
+### Dev baseline (tuning only)
+
+```bash
+python -m faultline.agent_eval --split dev \
+  --prices model_prices.json \
+  --judge-cache .faultline/judge_cache.json \
+  --json reports/agent-dev-baseline.json \
+  --trace-dir traces/dev-baseline
+```
+
+This writes:
+- `reports/agent-dev-baseline.json` (machine-readable report)
+- `reports/agent-dev-baseline.md` (summary)
+- `traces/dev-baseline/*.jsonl` (per-case traces)
+- `reports/runs.jsonl` (append-only run metadata; host-only base URL, no secrets)
+
+### Replay (no LLM calls)
+
+Score a previously recorded agent report without calling a model:
+
+```bash
+python -m faultline.agent_eval --replay reports/agent-dev-baseline.json \
+  --split dev \
+  --prices model_prices.json \
+  --json reports/agent-dev-baseline-replay.json
+```
+
+### Holdout milestone (run once)
+
+Only after dev performance is stable:
+
+```bash
+python -m faultline.agent_eval --split holdout \
+  --prices model_prices.json \
+  --judge-cache .faultline/judge_cache.json \
+  --json reports/agent-holdout-v1.json \
+  --trace-dir traces/holdout-v1
+```
+
+Do not tune or iterate on holdout results.
+
+### Tests
+
+```bash
+python -m unittest discover -s tests -t .
 ```
