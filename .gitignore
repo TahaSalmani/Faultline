@@ -6,4 +6,5 @@ __pycache__/
 *.db-wal
 *.db-shm
 .env
-traces/reports/invalid/
+traces/
+reports/invalid/
