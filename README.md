@@ -96,3 +96,16 @@ Do not tune or iterate on holdout results.
 ```bash
 python -m unittest discover -s tests -t .
 ```
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and pull request with Python 3.12
+on Ubuntu. It installs only the dependencies in `pyproject.toml`, runs the unit
+tests, builds the retrieval index, then applies two offline gates:
+
+- dev retrieval `recall@5` must be at least `0.82`
+- replay of `fixtures/replay/agent-dev-v1.json` must keep pass rate `>= 0.35`
+  and citation validity `>= 0.737`
+
+Replay and gates make no LLM/API calls and use no secrets.
+

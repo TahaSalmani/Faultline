@@ -9,6 +9,7 @@ import re
 import sqlite3
 import statistics
 import subprocess
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,7 +22,9 @@ from .agent import (
     AgentResult,
     configure_console,
     default_model,
+    extract_citations,
     make_client,
+    normalize_citation_hyphens,
     run_agent,
 )
 from .evallib import load_cases
@@ -33,6 +36,27 @@ DEFAULT_PRICES = Path("model_prices.json")
 DEFAULT_JUDGE_CACHE = Path(".faultline/judge_cache.json")
 DEFAULT_RUN_LOG = Path("reports/runs.jsonl")
 AGENT_TEMPERATURE = 0
+
+
+class RateLimitAbort(RuntimeError):
+    """Raised when a provider 429 makes the eval run an invalid quality signal."""
+
+
+def _is_rate_limit_text(text: Any) -> bool:
+    """Recognize OpenAI-compatible 429/rate-limit/quota error text."""
+    message = str(text or "").lower()
+    if "ratelimiterror" in message or "rate_limit_exceeded" in message:
+        return True
+    return "429" in message and (
+        "rate limit" in message or "ratelimit" in message or "quota" in message
+    )
+
+
+def _is_rate_limit_result(result: Any) -> bool:
+    return (
+        getattr(result, "stopped_reason", None) == "error"
+        and _is_rate_limit_text(getattr(result, "answer", ""))
+    )
 
 
 def _git_commit() -> str | None:
@@ -173,15 +197,15 @@ def _needle_present(answer_norm: str, needle: str) -> bool:
 
 
 def _split_target(target: str) -> tuple[str, str | None]:
-    path, _, anchor = str(target).partition("#")
+    path, _, anchor = normalize_citation_hyphens(target).partition("#")
     return path, (anchor or None)
 
 
 def _citation_matches(target: str, citations: set[str]) -> bool:
     path, anchor = _split_target(target)
     if anchor is None:
-        return any(citation.split("#")[0] == path for citation in citations)
-    return str(target) in citations
+        return any(_split_target(citation)[0] == path for citation in citations)
+    return any(_split_target(citation) == (path, anchor) for citation in citations)
 
 
 def check_must_cite(cited: set[str], targets: Any) -> dict:
@@ -327,7 +351,8 @@ def _load_chunks_by_path(db_path: Path) -> dict[str, set[str]]:
 
 def _citation_validity(cited: set[str], corpus: Path, index: dict[str, set[str]]) -> dict:
     items = []
-    for citation in sorted(cited):
+    for raw_citation in sorted(cited):
+        citation = normalize_citation_hyphens(raw_citation)
         path, anchor = _split_target(citation)
         file_exists = (corpus / path).is_file()
         anchor_known = path in index
@@ -347,6 +372,19 @@ def _citation_validity(cited: set[str], corpus: Path, index: dict[str, set[str]]
                 "valid": valid,
             }
         )
+    valid_count = sum(1 for item in items if item["valid"])
+    return {
+        "valid": valid_count,
+        "invalid": len(items) - valid_count,
+        "total": len(items),
+        "rate": (valid_count / len(items)) if items else None,
+        "items": items,
+    }
+
+
+def _anchored_citation_validity(validity: dict) -> dict:
+    """Validity for path#anchor citations only; bare paths are excluded."""
+    items = [item for item in (validity.get("items") or []) if item.get("anchor_checked")]
     valid_count = sum(1 for item in items if item["valid"])
     return {
         "valid": valid_count,
@@ -396,6 +434,7 @@ def score_case(
         "judge_rubric": _score_rubric(case, answer, judge),
     }
     citation_index = index if index is not None else _load_chunks_by_path(db_path)
+    validity = _citation_validity(result.cited, corpus, citation_index)
     row = {
         "case_id": case.get("id", "?"),
         "kind": case.get("kind", "unknown"),
@@ -408,7 +447,8 @@ def score_case(
         "unsupported_citations": sorted(result.unsupported_citations),
         "answer": answer,
         "checks": checks,
-        "citation_validity": _citation_validity(result.cited, corpus, citation_index),
+        "citation_validity": validity,
+        "anchored_citation_validity": _anchored_citation_validity(validity),
     }
     return row
 
@@ -436,6 +476,7 @@ def _runner_error_row(case: dict, exc: Exception) -> dict:
         "answer": "",
         "checks": checks,
         "citation_validity": {"valid": 0, "invalid": 0, "total": 0, "rate": None, "items": []},
+        "anchored_citation_validity": {"valid": 0, "invalid": 0, "total": 0, "rate": None, "items": []},
         "token_usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
         "estimated_cost_usd": None,
     }
@@ -590,9 +631,20 @@ def evaluate_agent(
     for case in cases:
         try:
             result = runner(case)
-        except Exception as exc:  # noqa: BLE001 - one bad run must not abort the suite
+        except Exception as exc:  # noqa: BLE001 - only rate limits abort the suite
+            message = f"{type(exc).__name__}: {exc}"
+            if _is_rate_limit_text(message):
+                raise RateLimitAbort(
+                    f"Provider rate limit reached on case {case.get('id', '?')}; "
+                    f"aborting after {len(rows)} completed case(s)."
+                ) from exc
             rows.append(_runner_error_row(case, exc))
             continue
+        if _is_rate_limit_result(result):
+            raise RateLimitAbort(
+                f"Provider rate limit reached on case {case.get('id', '?')}; "
+                f"aborting after {len(rows)} completed case(s)."
+            )
         row = score_case(case, result, judge, corpus=corpus, db_path=db_path, index=index)
         token_usage = _token_usage_from_trace(getattr(result, "trace_path", None))
         row["token_usage"] = token_usage
@@ -625,6 +677,8 @@ def _aggregate(
     checks: dict[str, dict] = {}
     cite_valid = 0
     cite_invalid = 0
+    anchored_valid = 0
+    anchored_invalid = 0
     must_cite_matched = 0
     must_cite_total = 0
     refusal_evaluated = 0
@@ -650,6 +704,12 @@ def _aggregate(
         validity = row.get("citation_validity") or {}
         cite_valid += int(validity.get("valid", 0) or 0)
         cite_invalid += int(validity.get("invalid", 0) or 0)
+
+        anchored = row.get("anchored_citation_validity")
+        if anchored is None:
+            anchored = _anchored_citation_validity(validity)
+        anchored_valid += int(anchored.get("valid", 0) or 0)
+        anchored_invalid += int(anchored.get("invalid", 0) or 0)
 
         must_cite = (row.get("checks") or {}).get("must_cite") or {}
         if isinstance(must_cite.get("total"), int):
@@ -687,6 +747,7 @@ def _aggregate(
         )
 
     citation_total = cite_valid + cite_invalid
+    anchored_total = anchored_valid + anchored_invalid
     report = {
         "split": split,
         "cases": total,
@@ -702,6 +763,12 @@ def _aggregate(
             "invalid": cite_invalid,
             "total": citation_total,
             "rate": round(cite_valid / citation_total, 3) if citation_total else None,
+        },
+        "anchored_citation_validity": {
+            "valid": anchored_valid,
+            "invalid": anchored_invalid,
+            "total": anchored_total,
+            "rate": round(anchored_valid / anchored_total, 3) if anchored_total else None,
         },
         "must_cite_recall": {
             "matched": must_cite_matched,
@@ -774,6 +841,12 @@ def format_agent_summary(report: dict) -> str:
             f"citation validity: valid={cv.get('valid', 0)}/{cv.get('total', 0)} "
             f"invalid={cv.get('invalid', 0)} rate={cv.get('rate')}"
         )
+    acv = report.get("anchored_citation_validity") or {}
+    if acv.get("total") is not None:
+        lines.append(
+            f"anchored citation validity: valid={acv.get('valid', 0)}/{acv.get('total', 0)} "
+            f"invalid={acv.get('invalid', 0)} rate={acv.get('rate')}"
+        )
     mcr = report.get("must_cite_recall") or {}
     lines.append(
         f"must_cite recall: {mcr.get('matched', 0)}/{mcr.get('total', 0)} rate={mcr.get('rate')}"
@@ -810,6 +883,9 @@ def format_agent_markdown(report: dict) -> str:
         f"- Citation validity: {((report.get('citation_validity') or {}).get('valid', 0))}/"
         f"{((report.get('citation_validity') or {}).get('total', 0))} "
         f"(rate={((report.get('citation_validity') or {}).get('rate'))})",
+        f"- Anchored citation validity: {((report.get('anchored_citation_validity') or {}).get('valid', 0))}/"
+        f"{((report.get('anchored_citation_validity') or {}).get('total', 0))} "
+        f"(rate={((report.get('anchored_citation_validity') or {}).get('rate'))})",
         f"- must_cite recall: {((report.get('must_cite_recall') or {}).get('matched', 0))}/"
         f"{((report.get('must_cite_recall') or {}).get('total', 0))} "
         f"(rate={((report.get('must_cite_recall') or {}).get('rate'))})",
@@ -885,8 +961,15 @@ def write_agent_report(report: dict, path: Path) -> Path:
 
 
 def _result_from_row(row: dict) -> AgentResult:
-    """Reconstruct an AgentResult from a saved report row (replay mode)."""
-    cited = set(row.get("cited") or [])
+    """Reconstruct an AgentResult from a saved report row (replay mode).
+
+    Citations are re-extracted from the recorded answer so parser fixes apply
+    to old reports; saved ``cited`` values are only a fallback for rows that
+    have no answer text.
+    """
+    answer = row.get("answer") or ""
+    saved_cited = {normalize_citation_hyphens(c) for c in (row.get("cited") or [])}
+    cited = extract_citations(answer) if answer else saved_cited
     tool_calls = row.get("tool_calls")
     if tool_calls is None:
         tool_calls = [
@@ -894,13 +977,15 @@ def _result_from_row(row: dict) -> AgentResult:
             for i, name in enumerate(row.get("tools_called") or [])
         ]
     return AgentResult(
-        answer=row.get("answer") or "",
+        answer=answer,
         stopped_reason=row.get("stopped_reason", "unknown"),
         steps=int(row.get("steps") or 0),
         tool_calls=list(tool_calls),
-        retrieved=set(row.get("retrieved") or cited),
+        retrieved={normalize_citation_hyphens(c) for c in (row.get("retrieved") or cited)},
         cited=cited,
-        unsupported_citations=set(row.get("unsupported_citations") or []),
+        unsupported_citations={
+            normalize_citation_hyphens(c) for c in (row.get("unsupported_citations") or [])
+        },
         trace_path=row.get("trace_path"),
     )
 
@@ -1030,18 +1115,22 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_judge:
         judge_model = args.judge_model or args.model or default_model()
         judge = make_cached_judge(make_llm_judge(client, judge_model), judge_model, args.judge_cache)
-    report = evaluate_agent(
-        cases,
-        judge=judge,
-        split=args.split,
-        max_steps=args.max_steps,
-        client=client,
-        corpus=args.corpus,
-        db_path=args.db,
-        model=args.model,
-        trace_dir=str(args.trace_dir) if args.trace_dir else None,
-        price_path=args.prices,
-    )
+    try:
+        report = evaluate_agent(
+            cases,
+            judge=judge,
+            split=args.split,
+            max_steps=args.max_steps,
+            client=client,
+            corpus=args.corpus,
+            db_path=args.db,
+            model=args.model,
+            trace_dir=str(args.trace_dir) if args.trace_dir else None,
+            price_path=args.prices,
+        )
+    except RateLimitAbort as exc:
+        print(f"aborted: {exc}", file=sys.stderr)
+        return 2
     print(format_agent_summary(report))
     if args.json:
         md = write_agent_report(report, args.json)

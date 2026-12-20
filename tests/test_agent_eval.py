@@ -14,6 +14,7 @@ from faultline import agent, agent_eval
 from faultline.agent import AgentResult
 from faultline.agent_eval import (
     JudgeVerdict,
+    RateLimitAbort,
     append_run_log,
     check_key_facts,
     check_must_cite,
@@ -435,6 +436,37 @@ class EvaluateAgentTest(unittest.TestCase):
         self.assertEqual(row["stopped_reason"], "exception")
         self.assertIn("network down", row["checks"]["run"]["error"])
 
+    def test_rate_limit_result_aborts_immediately(self):
+        cases = [make_case("first"), make_case("second")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            return make_result(
+                answer="RateLimitError: Error code: 429 - Rate limit reached",
+                stopped="error",
+            )
+
+        with mock.patch.object(agent_eval, "score_case") as score:
+            with self.assertRaises(RateLimitAbort):
+                evaluate_agent(cases, runner=runner)
+
+        self.assertEqual(seen, ["first"])
+        score.assert_not_called()
+
+    def test_rate_limit_exception_aborts_before_recording_failed_row(self):
+        cases = [make_case("first"), make_case("second")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            raise RuntimeError("RateLimitError: Error code: 429 - quota exceeded")
+
+        with self.assertRaises(RateLimitAbort):
+            evaluate_agent(cases, runner=runner)
+
+        self.assertEqual(seen, ["first"])
+
     def test_judge_receives_case_and_answer(self):
         seen = {}
 
@@ -533,6 +565,34 @@ class CitationValidityTest(unittest.TestCase):
         self.assertFalse(by_citation["docs/runbooks/encoding.md#nope"]["anchor_exists"])
         self.assertFalse(by_citation["notes/missing.md#x"]["file_exists"])
 
+    def test_anchored_validity_counts_only_path_anchor_citations(self):
+        case = make_case()
+        result = make_result(
+            answer="see docs/runbooks/encoding.md and docs/runbooks/encoding.md#fix",
+            cited={
+                "docs/runbooks/encoding.md",
+                "docs/runbooks/encoding.md#fix",
+                "docs/runbooks/encoding.md#nope",
+            },
+        )
+        row = score_case(case, result, corpus=CORPUS, db_path=self.db)
+
+        full = row["citation_validity"]
+        anchored = row["anchored_citation_validity"]
+        self.assertEqual((full["valid"], full["invalid"], full["total"]), (2, 1, 3))
+        self.assertEqual((anchored["valid"], anchored["invalid"], anchored["total"]), (1, 1, 2))
+        self.assertEqual(
+            {item["citation"] for item in anchored["items"]},
+            {"docs/runbooks/encoding.md#fix", "docs/runbooks/encoding.md#nope"},
+        )
+
+    def test_must_cite_normalizes_unicode_hyphens_before_matching(self):
+        check = check_must_cite(
+            {"docs/runbooks/db-locked.md#root\u2011cause"},
+            ["docs/runbooks/db-locked.md#root-cause"],
+        )
+        self.assertTrue(check["passed"])
+
     def test_aggregate_reports_overall_citation_validity_rate(self):
         cases = [
             make_case("a", must_cite=["docs/runbooks/encoding.md#fix"]),
@@ -548,6 +608,9 @@ class CitationValidityTest(unittest.TestCase):
         self.assertEqual(cv["invalid"], 1)
         self.assertEqual(cv["total"], 3)
         self.assertAlmostEqual(cv["rate"], 2 / 3, places=3)
+        acv = report["anchored_citation_validity"]
+        self.assertEqual((acv["valid"], acv["invalid"], acv["total"]), (2, 1, 3))
+        self.assertAlmostEqual(acv["rate"], 2 / 3, places=3)
 
 
 class MustCiteRecallAggregateTest(unittest.TestCase):
@@ -736,6 +799,39 @@ class ReplayModeTest(unittest.TestCase):
         self.assertEqual(report["token_usage"]["total_tokens"], 19)
         self.assertIsNotNone(report["estimated_cost_usd"])
         self.assertIn("citation_validity", report["results"][0])
+        self.assertIn("anchored_citation_validity", report["results"][0])
+
+    def test_replay_reextracts_citations_with_normalized_hyphens(self):
+        case = make_case("u", must_cite=["docs/runbooks/db-locked.md#root-cause"])
+        recorded = {
+            "split": "dev",
+            "max_steps": 8,
+            "model": "recorded-model",
+            "results": [
+                {
+                    "case_id": "u",
+                    "answer": "See docs/runbooks/db-locked.md#root\u2011cause.",
+                    "cited": ["docs/runbooks/db-locked.md#root"],  # old, broken parse
+                    "stopped_reason": "final",
+                    "steps": 1,
+                    "tools_called": [],
+                    "tool_calls": [],
+                    "token_usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }
+            ],
+        }
+        report = evaluate_replay(
+            recorded,
+            [case],
+            corpus=CORPUS,
+            db_path=self.db,
+            prices={"recorded-model": {"input_per_1m": 1.0, "output_per_1m": 2.0}},
+        )
+        row = report["results"][0]
+        self.assertEqual(row["cited"], ["docs/runbooks/db-locked.md#root-cause"])
+        self.assertTrue(row["checks"]["must_cite"]["passed"])
+        self.assertEqual(row["citation_validity"]["valid"], 1)
+        self.assertEqual(row["anchored_citation_validity"]["valid"], 1)
 
     def test_replay_cli_flag_loads_report_and_writes_outputs(self):
         cases = [make_case("ok", must_cite=[])]
@@ -886,6 +982,103 @@ class RealRunAgentTest(unittest.TestCase):
         row = report["results"][0]
         self.assertFalse(row["passed"])
         self.assertFalse(row["checks"]["must_not_cite"]["passed"])
+
+
+class DuplicateToolCallGuardTest(unittest.TestCase):
+    def test_duplicate_tool_call_is_blocked_not_executed(self):
+        executions = []
+
+        def search(args):
+            executions.append(args)
+            return {"hits": [{"citation": "docs/a.md#fix"}]}
+
+        client = scripted_client(
+            ScriptedMessage(
+                tool_calls=[ScriptedCall("c1", "search_docs", '{"query":"x"}')]
+            ),
+            ScriptedMessage(
+                tool_calls=[ScriptedCall("c2", "search_docs", '{"query":"x"}')]
+            ),
+            ScriptedMessage(content="See docs/a.md#fix"),
+        )
+        with mock.patch.object(agent, "load_dotenv", return_value=None):
+            result = agent.run_agent(
+                "q",
+                client=client,
+                model="m",
+                tools={"search_docs": search},
+                trace_dir=None,
+                max_steps=4,
+            )
+
+        self.assertEqual(executions, [{"query": "x"}])
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(len(result.tool_calls), 2)
+        self.assertNotIn("duplicate", result.tool_calls[0])
+        self.assertTrue(result.tool_calls[1]["duplicate"])
+        self.assertFalse(result.tool_calls[1]["ok"])
+        last_messages = client.chat.completions.calls[2]["messages"]
+        self.assertIn("duplicate tool call blocked", last_messages[-1]["content"])
+
+    def test_different_arguments_are_not_blocked(self):
+        executions = []
+
+        def search(args):
+            executions.append(args)
+            return {"hits": [{"citation": "docs/a.md#fix"}]}
+
+        client = scripted_client(
+            ScriptedMessage(
+                tool_calls=[ScriptedCall("c1", "search_docs", '{"query":"x"}')]
+            ),
+            ScriptedMessage(
+                tool_calls=[ScriptedCall("c2", "search_docs", '{"query":"y"}')]
+            ),
+            ScriptedMessage(content="See docs/a.md#fix"),
+        )
+        with mock.patch.object(agent, "load_dotenv", return_value=None):
+            result = agent.run_agent(
+                "q",
+                client=client,
+                model="m",
+                tools={"search_docs": search},
+                trace_dir=None,
+                max_steps=4,
+            )
+
+        self.assertEqual(executions, [{"query": "x"}, {"query": "y"}])
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertFalse(any(call.get("duplicate") for call in result.tool_calls))
+        self.assertTrue(all(call["ok"] for call in result.tool_calls))
+
+
+class RateLimitMainTest(unittest.TestCase):
+    def test_main_aborts_without_report_or_run_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "reports" / "aborted.json"
+            log_path = Path(tmp) / "reports" / "runs.jsonl"
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "load_cases",
+                                  return_value=[make_case("first")]),
+                mock.patch.object(agent_eval, "make_client", return_value=object()),
+                mock.patch.object(agent_eval, "evaluate_agent",
+                                  side_effect=RateLimitAbort("429 rate limit")),
+                mock.patch.object(agent_eval, "write_agent_report") as write_report,
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch.object(agent_eval, "append_run_log",
+                                  wraps=agent_eval.append_run_log) as append,
+                mock.patch("builtins.print"),
+            ):
+                rc = agent_eval.main(
+                    ["--split", "dev", "--json", str(out_path), "--no-judge"]
+                )
+
+            self.assertEqual(rc, 2)
+            write_report.assert_not_called()
+            append.assert_not_called()
+            self.assertFalse(out_path.exists())
+            self.assertFalse(log_path.exists())
 
 
 class DefaultMaxStepsTest(unittest.TestCase):

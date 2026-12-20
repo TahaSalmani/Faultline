@@ -83,7 +83,26 @@ TOOL_SCHEMAS = [
 ]
 
 MAX_TOOL_CHARS = 6000
+MAX_TOOL_CONTEXT_CHARS = 1200
+MAX_SEARCH_CALLS = 4
+MAX_READ_CALLS = 3
+MAX_CONTEXT_MESSAGES = 14
 CITATION_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:md|py|txt|log|yaml|json)(?:#[A-Za-z0-9_-]+)?")
+WORD_RE = re.compile(r"[a-z0-9]+")
+# U+2010..U+2015 and U+2212 are typographic hyphens that models emit inside
+# heading slugs. Fold them before regex matching so `path#root-cause` survives.
+_CITATION_HYPHENS = {codepoint: "-" for codepoint in range(0x2010, 0x2016)}
+_CITATION_HYPHENS[0x2212] = "-"
+
+
+def normalize_citation_hyphens(text: Any) -> str:
+    """Fold Unicode hyphen variants to ASCII before citation parsing."""
+    return str(text or "").translate(_CITATION_HYPHENS)
+
+
+def extract_citations(text: Any) -> set[str]:
+    """Extract path#anchor citations, tolerating Unicode hyphens."""
+    return set(CITATION_RE.findall(normalize_citation_hyphens(text)))
 
 
 
@@ -283,19 +302,37 @@ def run_agent(
     calls: list[dict] = []
     retrieved: set[str] = set()
     seen_tool_calls: set[tuple[str, str]] = set()
+    seen_searches: list[tuple[str, frozenset[str]]] = []
+    seen_reads: set[tuple[str, int, int | None]] = set()
+    search_calls = 0
+    read_calls = 0
 
     for step in range(1, max_steps + 1):
+        messages = _trim_messages(messages)
         started = time.perf_counter()
         try:
             resp = client.chat.completions.create(
                 model=model, messages=messages, tools=TOOL_SCHEMAS, temperature=0
             )
         except Exception as exc:  # noqa: BLE001 - surface the failure, keep the trace
-            message = f"{type(exc).__name__}: {exc}"
+            message = _tool_error(exc)
             trace.log(
                 "error", step=step, error=message,
                 **_step_stats(latency_ms=_elapsed_ms(started)),
             )
+            if _is_context_limit_error(exc):
+                answer = (
+                    "Agent error: the model request exceeded the provider context "
+                    "limit before a grounded answer was produced."
+                )
+                return AgentResult(
+                    answer=answer,
+                    stopped_reason="error",
+                    steps=step,
+                    tool_calls=calls,
+                    retrieved=retrieved,
+                    trace_path=str(trace.path) if trace.path else None,
+                )
             return AgentResult(
                 answer=(
                     "Agent error: the model call failed before a grounded "
@@ -312,7 +349,7 @@ def run_agent(
 
         if not msg.tool_calls:
             answer = msg.content or ""
-            cited = set(CITATION_RE.findall(answer))
+            cited = extract_citations(answer)
             trace.log("final", step=step, answer=answer, **step_stats)
             return AgentResult(
                 answer=answer, stopped_reason="final", steps=step, tool_calls=calls,
@@ -332,14 +369,16 @@ def run_agent(
         })
 
         for c in msg.tool_calls:
-            call_key = (c.function.name, c.function.arguments or "")
+            raw_args = c.function.arguments or ""
+            call_key = (c.function.name, raw_args)
+            parsed_args: dict[str, Any] | None = None
             if call_key in seen_tool_calls:
                 result = {
                     "error": "duplicate tool call blocked: same tool and arguments already used",
                     "name": c.function.name,
                 }
                 ok = False
-                text = json.dumps(result, ensure_ascii=False, default=str)[:MAX_TOOL_CHARS]
+                text = _result_for_context(c.function.name, result)
                 calls.append(
                     {
                         "step": step,
@@ -362,16 +401,85 @@ def run_agent(
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
                 continue
 
+            try:
+                maybe_args = json.loads(raw_args or "{}")
+                if isinstance(maybe_args, dict):
+                    parsed_args = maybe_args
+            except json.JSONDecodeError:
+                parsed_args = None
+
+            if c.function.name == "search_docs":
+                query = "" if parsed_args is None else str(parsed_args.get("query", ""))
+                signature = _search_signature(query)
+                if search_calls >= MAX_SEARCH_CALLS:
+                    result = {
+                        "error": "search limit reached; use existing evidence or answer with insufficient evidence",
+                        "query": query,
+                    }
+                    ok = False
+                    text = _result_for_context(c.function.name, result)
+                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "search_limit"})
+                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="search_limit", result_preview=text[:300], **step_stats)
+                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    continue
+                if any(_similar_search(prev, signature) for prev in seen_searches):
+                    result = {
+                        "error": "similar search already performed; reuse existing evidence instead of repeating search",
+                        "query": query,
+                    }
+                    ok = False
+                    text = _result_for_context(c.function.name, result)
+                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "similar_search"})
+                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="similar_search", result_preview=text[:300], **step_stats)
+                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    continue
+                search_calls += 1
+                seen_searches.append(signature)
+
+            if c.function.name == "read_file_snippet" and parsed_args is not None:
+                path = str(parsed_args.get("path", ""))
+                start_line = int(parsed_args.get("start_line", 1) or 1)
+                end_line = parsed_args.get("end_line")
+                end_line = int(end_line) if isinstance(end_line, int) else None
+                read_key = (path, start_line, end_line)
+                if read_key in seen_reads:
+                    result = {
+                        "error": "duplicate read blocked: same file span already retrieved",
+                        "path": path,
+                        "start_line": start_line,
+                        "end_line": end_line,
+                    }
+                    ok = False
+                    text = _result_for_context(c.function.name, result)
+                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "duplicate_read"})
+                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="duplicate_read", result_preview=text[:300], **step_stats)
+                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    continue
+                if read_calls >= MAX_READ_CALLS:
+                    result = {
+                        "error": "read limit reached; answer from retrieved evidence or report insufficient evidence",
+                        "path": path,
+                    }
+                    ok = False
+                    text = _result_for_context(c.function.name, result)
+                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "read_limit"})
+                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="read_limit", result_preview=text[:300], **step_stats)
+                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    continue
+                read_calls += 1
+                seen_reads.add(read_key)
+
             seen_tool_calls.add(call_key)
-            ok, result = _run_tool(c.function.name, c.function.arguments, tools)
-            text = json.dumps(result, ensure_ascii=False, default=str)[:MAX_TOOL_CHARS]
-            retrieved.update(CITATION_RE.findall(text))
+            ok, result = _run_tool(c.function.name, raw_args, tools)
+            full_text = json.dumps(result, ensure_ascii=False, default=str)[:MAX_TOOL_CHARS]
+            retrieved.update(extract_citations(full_text))
+            context_text = _result_for_context(c.function.name, result)
             calls.append({"step": step, "name": c.function.name,
                           "arguments": c.function.arguments, "ok": ok})
             trace.log("tool_call", step=step, name=c.function.name,
-                      arguments=c.function.arguments, ok=ok, result_preview=text[:300],
+                      arguments=c.function.arguments, ok=ok, result_preview=context_text[:300],
                       **step_stats)
-            messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+            messages.append({"role": "tool", "tool_call_id": c.id, "content": context_text})
 
     answer = "Insufficient evidence: the step limit was reached before a grounded answer was found."
     trace.log("max_steps", answer=answer, **step_stats)
@@ -384,6 +492,134 @@ def run_agent(
 def _unsupported(cited: set[str], retrieved: set[str]) -> set[str]:
     retrieved_paths = {r.split("#")[0] for r in retrieved}
     return {c for c in cited if c not in retrieved and c.split("#")[0] not in retrieved_paths}
+
+
+def _tool_error(exc: Exception) -> str:
+    """Compact, safe tool/error text for model context."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _is_context_limit_error(exc: Exception) -> bool:
+    """True for provider 413 / context-too-large errors."""
+    text = str(exc).lower()
+    name = type(exc).__name__.lower()
+    if "413" in text or "context_length" in text or "too large" in text:
+        return True
+    return "request too large" in text or "tokens per minute" in text or "tpM" in str(exc) or "context" in name and "too" in text
+
+
+def _tokenize(text: str) -> set[str]:
+    return {token for token in WORD_RE.findall(text.lower()) if len(token) > 2}
+
+
+def _compact_search_result(result: Any) -> Any:
+    """Keep search results small and evidence-focused for the model."""
+    if not isinstance(result, dict):
+        return result
+    hits = result.get("hits")
+    if not isinstance(hits, list):
+        return result
+    compact_hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for hit in hits[:4]:
+        if not isinstance(hit, dict):
+            continue
+        citation = hit.get("citation")
+        key = str(citation or hit.get("path") or hit.get("anchor") or hit)
+        if key in seen:
+            continue
+        seen.add(key)
+        compact_hits.append(
+            {
+                "citation": hit.get("citation"),
+                "path": hit.get("path"),
+                "heading": hit.get("heading"),
+                "preview": str(hit.get("preview", ""))[:240],
+            }
+        )
+    return {"query": result.get("query"), "hits": compact_hits}
+
+
+def _compact_read_result(result: Any) -> Any:
+    """Keep file snippets small; citations are already in the snippet text."""
+    if not isinstance(result, dict):
+        return result
+    text = str(result.get("text", ""))
+    if len(text) > MAX_TOOL_CONTEXT_CHARS:
+        text = text[:MAX_TOOL_CONTEXT_CHARS] + "\n...[truncated]..."
+    return {
+        "path": result.get("path"),
+        "start_line": result.get("start_line"),
+        "end_line": result.get("end_line"),
+        "text": text,
+    }
+
+
+def _compact_tool_result(name: str, result: Any) -> Any:
+    if name == "search_docs":
+        return _compact_search_result(result)
+    if name == "read_file_snippet":
+        return _compact_read_result(result)
+    return result
+
+
+def _result_for_context(name: str, result: Any) -> str:
+    compact = _compact_tool_result(name, result)
+    text = json.dumps(compact, ensure_ascii=False, default=str)
+    if len(text) > MAX_TOOL_CONTEXT_CHARS:
+        text = text[:MAX_TOOL_CONTEXT_CHARS] + "...[truncated]"
+    return text
+
+
+def _search_signature(query: str) -> tuple[str, frozenset[str]]:
+    tokens = _tokenize(query)
+    if not tokens:
+        normalized = " ".join(query.lower().split())
+        return normalized, frozenset({normalized} if normalized else set())
+    ordered = sorted(tokens)
+    return " ".join(ordered[:6]), frozenset(ordered)
+
+
+def _similar_search(previous: tuple[str, frozenset[str]], current: tuple[str, frozenset[str]]) -> bool:
+    prev_norm, prev_tokens = previous
+    cur_norm, cur_tokens = current
+    if not prev_tokens or not cur_tokens:
+        return prev_norm == cur_norm
+    if prev_norm == cur_norm or prev_tokens == cur_tokens:
+        return True
+    overlap = len(prev_tokens & cur_tokens)
+    smaller = min(len(prev_tokens), len(cur_tokens))
+    union = len(prev_tokens | cur_tokens)
+    return overlap == smaller or (union > 0 and overlap / union >= 0.75)
+
+
+def _trim_messages(messages: list[dict], *, keep_last: int | None = None) -> list[dict]:
+    """Drop old tool chatter while keeping system/user and recent context."""
+    limit = MAX_CONTEXT_MESSAGES if keep_last is None else keep_last
+    if len(messages) <= limit:
+        return messages
+    kept = [messages[0], messages[1]]
+    tail = messages[-(limit - 2):]
+    # Avoid orphaning a tool result without its assistant tool_calls.
+    while tail and tail[0].get("role") == "tool":
+        tail = tail[1:]
+    # Avoid keeping an assistant tool_call message without all its tool results.
+    if tail and tail[0].get("role") == "assistant" and tail[0].get("tool_calls"):
+        tool_ids = {
+            tc.get("id")
+            for tc in (tail[0].get("tool_calls") or [])
+            if isinstance(tc, dict)
+        }
+        seen_ids = {
+            m.get("tool_call_id")
+            for m in tail[1:]
+            if m.get("role") == "tool"
+        }
+        if not tool_ids.issubset(seen_ids):
+            tail = tail[1:]
+            while tail and tail[0].get("role") == "tool":
+                tail = tail[1:]
+    return kept + tail
 
 
 def main() -> None:
