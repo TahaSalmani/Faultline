@@ -398,6 +398,136 @@ class RunAgentTest(PatchDotenvMixin, unittest.TestCase):
         # Nothing was retrieved, so every citation is unsupported.
         self.assertEqual(result.unsupported_citations, result.cited)
 
+    def test_citation_extraction_normalizes_unicode_hyphens(self):
+        for dash in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212":
+            with self.subTest(dash=hex(ord(dash))):
+                text = f"see docs/runbooks/db-locked.md#root{dash}cause"
+                self.assertEqual(
+                    agent.extract_citations(text),
+                    {"docs/runbooks/db-locked.md#root-cause"},
+                )
+
+    def test_final_answer_normalizes_unicode_hyphen_citations(self):
+        client = fake_client(final("See docs/runbooks/db-locked.md#root\u2011cause."))
+        result = agent.run_agent("q", client=client, tools={}, trace_dir=None)
+
+        self.assertEqual(result.cited, {"docs/runbooks/db-locked.md#root-cause"})
+        self.assertEqual(result.unsupported_citations, result.cited)
+
+    def test_repeated_searches_are_deduped_and_capped(self):
+        search_calls = []
+
+        def search(args):
+            search_calls.append(args["query"])
+            return {"hits": [{"citation": "docs/a.md#x", "path": "docs/a.md", "heading": "X", "preview": "p"}]}
+
+        client = fake_client(
+            FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "db locked error"})]),
+            FakeMessage(tool_calls=[tool_call("c2", "search_docs", {"query": "db error locked"})]),
+            FakeMessage(tool_calls=[tool_call("c3", "search_docs", {"query": "encoding error utf8"})]),
+            FakeMessage(tool_calls=[tool_call("c4", "search_docs", {"query": "chunking short text"})]),
+            FakeMessage(tool_calls=[tool_call("c5", "search_docs", {"query": "config keyerror"})]),
+            FakeMessage(tool_calls=[tool_call("c6", "search_docs", {"query": "disk full archive"})]),
+            final("Insufficient evidence."),
+        )
+
+        result = agent.run_agent(
+            "q", client=client, tools={"search_docs": search}, trace_dir=None, max_steps=7
+        )
+
+        self.assertEqual(result.stopped_reason, "final")
+        # first + third/fourth/fifth are distinct; second is similar, sixth exceeds cap
+        self.assertEqual(search_calls, ["db locked error", "encoding error utf8", "chunking short text", "config keyerror"])
+        blocked = [c for c in result.tool_calls if not c["ok"]]
+        self.assertTrue(any(c.get("blocked") == "similar_search" for c in blocked))
+        self.assertTrue(any(c.get("blocked") == "search_limit" for c in blocked))
+
+    def test_tool_result_context_is_compacted(self):
+        big = "X" * 5000
+        client = fake_client(
+            FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "db locked"})]),
+            final("Insufficient evidence."),
+        )
+        tools = {
+            "search_docs": lambda a: {
+                "query": a["query"],
+                "hits": [
+                    {
+                        "citation": "docs/runbooks/db-locked.md#fix",
+                        "path": "docs/runbooks/db-locked.md",
+                        "heading": "Fix",
+                        "preview": big,
+                        "irrelevant": big,
+                    }
+                ],
+            }
+        }
+
+        result = agent.run_agent("q", client=client, tools=tools, trace_dir=None)
+
+        tool_message = client.chat.completions.calls[1]["messages"][-1]["content"]
+        self.assertLess(len(tool_message), agent.MAX_TOOL_CONTEXT_CHARS + 50)
+        self.assertIn("docs/runbooks/db-locked.md#fix", tool_message)
+        self.assertNotIn("irrelevant", tool_message)
+        self.assertIn("docs/runbooks/db-locked.md#fix", result.retrieved)
+
+    def test_context_trims_old_tool_messages(self):
+        client = fake_client(
+            FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "q1"})]),
+            FakeMessage(tool_calls=[tool_call("c2", "search_docs", {"query": "q2"})]),
+            FakeMessage(tool_calls=[tool_call("c3", "search_docs", {"query": "q3"})]),
+            FakeMessage(tool_calls=[tool_call("c4", "search_docs", {"query": "q4"})]),
+            final("Insufficient evidence."),
+        )
+        tools = {
+            "search_docs": lambda a: {
+                "hits": [{"citation": f"docs/{a['query']}.md#x", "path": f"docs/{a['query']}.md", "heading": "X", "preview": "p"}]
+            }
+        }
+
+        old_limit = agent.MAX_CONTEXT_MESSAGES
+        self.addCleanup(setattr, agent, "MAX_CONTEXT_MESSAGES", old_limit)
+        agent.MAX_CONTEXT_MESSAGES = 6
+
+        result = agent.run_agent("q", client=client, tools=tools, trace_dir=None, max_steps=6)
+
+        self.assertEqual(result.stopped_reason, "final")
+        # later calls should not keep growing unboundedly
+        fourth_messages = client.chat.completions.calls[3]["messages"]
+        fifth_messages = client.chat.completions.calls[4]["messages"]
+        self.assertLessEqual(len(fourth_messages), 8)
+        self.assertLessEqual(len(fifth_messages), 8)
+        self.assertLessEqual(len(fifth_messages), len(client.chat.completions.calls[2]["messages"]) + 2)
+        self.assertEqual(fourth_messages[0]["role"], "system")
+        self.assertEqual(fourth_messages[1]["role"], "user")
+        self.assertEqual(fifth_messages[0]["role"], "system")
+        self.assertEqual(fifth_messages[1]["role"], "user")
+
+    def test_http_413_is_handled_gracefully(self):
+        client = fake_client(RuntimeError("Error code: 413 - Request too large for model ... tokens per minute (TPM): Limit 8000, Requested 8147"))
+        result = agent.run_agent("q", client=client, tools={}, trace_dir=None)
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertIn("context limit", result.answer.lower())
+        self.assertNotIn("Traceback", result.answer)
+
+    def test_http_413_after_evidence_returns_plain_error(self):
+        first = FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "db locked"})])
+        err = RuntimeError("Error code: 413 - Request too large for model ... TPM")
+        client = fake_client(first, err)
+        tools = {
+            "search_docs": lambda a: {
+                "hits": [{"citation": "docs/runbooks/db-locked.md#fix", "path": "docs/runbooks/db-locked.md", "heading": "Fix", "preview": "x"}]
+            }
+        }
+
+        result = agent.run_agent("q", client=client, tools=tools, trace_dir=None)
+
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertIn("context limit", result.answer.lower())
+        self.assertNotIn("docs/runbooks/db-locked.md#fix", result.answer)
+        self.assertNotIn("docs/", result.answer)
+        self.assertIn("docs/runbooks/db-locked.md#fix", result.retrieved)
+
     def test_tool_call_is_executed_and_result_is_fed_back(self):
         first = FakeMessage(
             tool_calls=[tool_call("call_1", "search_docs", {"query": "db locked"})]
