@@ -10,3 +10,4 @@ traces/
 reports/invalid/
 build/
 *.egg-info/
+reports/*.partial.jsonl

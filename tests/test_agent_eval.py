@@ -1052,6 +1052,191 @@ class DuplicateToolCallGuardTest(unittest.TestCase):
         self.assertTrue(all(call["ok"] for call in result.tool_calls))
 
 
+class RateLimitAbortTest(unittest.TestCase):
+    def test_aborts_before_second_case_and_returns_no_report(self):
+        cases = [make_case("first"), make_case("second")]
+
+        def runner(case):
+            if case["id"] == "first":
+                return make_result(
+                    answer="Error code: 429 - rate limit exceeded, please try again later",
+                    stopped="error",
+                )
+            raise AssertionError("second case should not run after rate-limit abort")
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(cases, runner=runner)
+
+        self.assertIn("first", str(ctx.exception))
+        self.assertIn("0 completed case", str(ctx.exception))
+
+    def test_exception_rate_limit_also_aborts(self):
+        cases = [make_case("first"), make_case("second")]
+
+        def runner(case):
+            raise RuntimeError("429 Too Many Requests: rate limit reached")
+
+        with self.assertRaises(RateLimitAbort):
+            evaluate_agent(cases, runner=runner)
+
+
+class RateLimitRetryAndCheckpointTest(unittest.TestCase):
+    def test_per_minute_rate_limit_waits_and_retries_same_case(self):
+        cases = [make_case("first"), make_case("second")]
+        sleeps = []
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            if case["id"] == "first" and seen.count("first") == 1:
+                raise RuntimeError("Error code: 429 - rate limit reached, try again in 2s")
+            return make_result(answer="ok")
+
+        report = evaluate_agent(
+            cases,
+            runner=runner,
+            sleep=sleeps.append,
+            max_rate_limit_waits=3,
+        )
+
+        self.assertEqual(seen, ["first", "first", "second"])
+        self.assertEqual(sleeps, [2.0])
+        self.assertEqual(report["cases"], 2)
+        self.assertEqual(report["passed"], 2)
+
+    def test_daily_rate_limit_aborts_without_retry(self):
+        cases = [make_case("first"), make_case("second")]
+        sleeps = []
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            raise RuntimeError(
+                "Error code: 429 - requests per day (RPD) limit reached for model"
+            )
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(cases, runner=runner, sleep=sleeps.append)
+
+        self.assertEqual(seen, ["first"])
+        self.assertEqual(sleeps, [])
+        self.assertIn("daily limit", str(ctx.exception))
+
+    def test_per_minute_rate_limit_aborts_after_three_waits(self):
+        cases = [make_case("first")]
+        sleeps = []
+
+        def runner(case):
+            raise RuntimeError("429 Too Many Requests: TPM limit, try again in 1.5s")
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(cases, runner=runner, sleep=sleeps.append, max_rate_limit_waits=3)
+
+        self.assertEqual(sleeps, [1.5, 1.5, 1.5])
+        self.assertIn("after 3 waits", str(ctx.exception))
+
+    def test_checkpoint_written_and_resume_continues_remaining_cases(self):
+        cases = [make_case("first"), make_case("second"), make_case("third")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            if case["id"] == "second":
+                raise RuntimeError("429 TPM limit, try again in 1s")
+            return make_result(answer=f"ok {case['id']}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "agent-dev.partial.jsonl"
+            meta = agent_eval._checkpoint_meta(
+                split="dev", model="m", max_steps=8, report_path=Path(tmp) / "report.json"
+            )
+            with self.assertRaises(RateLimitAbort) as ctx:
+                evaluate_agent(
+                    cases,
+                    runner=runner,
+                    split="dev",
+                    max_steps=8,
+                    model="m",
+                    checkpoint_path=checkpoint,
+                    checkpoint_meta=meta,
+                    sleep=lambda _: None,
+                    max_rate_limit_waits=0,
+                )
+            self.assertIn("1 completed case", str(ctx.exception))
+            self.assertTrue(checkpoint.exists())
+
+            meta_loaded, rows = agent_eval.load_checkpoint(checkpoint)
+            self.assertEqual(meta_loaded["model"], "m")
+            self.assertEqual(meta_loaded["max_steps"], 8)
+            self.assertEqual(meta_loaded["system_prompt_sha256"], agent_eval._system_prompt_sha256())
+            self.assertEqual([r["case_id"] for r in rows], ["first"])
+
+            resumed_seen = []
+
+            def resume_runner(case):
+                resumed_seen.append(case["id"])
+                return make_result(answer=f"ok {case['id']}")
+
+            report = evaluate_agent(
+                cases,
+                runner=resume_runner,
+                split="dev",
+                max_steps=8,
+                model="m",
+                checkpoint_path=checkpoint,
+                checkpoint_meta={"_meta": True, **meta_loaded},
+                completed_rows=rows,
+            )
+
+        self.assertEqual(resumed_seen, ["second", "third"])
+        self.assertEqual([r["case_id"] for r in report["results"]], ["first", "second", "third"])
+
+    def test_resume_refuses_when_model_or_prompt_differs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "partial.jsonl"
+            checkpoint.write_text(
+                json.dumps({
+                    "_meta": True,
+                    "split": "dev",
+                    "model": "old-model",
+                    "max_steps": 8,
+                    "system_prompt_sha256": "old-hash",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                agent_eval._validate_resume_meta(
+                    agent_eval.load_checkpoint(checkpoint)[0],
+                    model="new-model",
+                    max_steps=8,
+                    system_prompt_sha256=agent_eval._system_prompt_sha256(),
+                )
+            self.assertIn("refusing to resume", str(ctx.exception))
+            self.assertIn("model", str(ctx.exception))
+
+    def test_resume_refuses_when_max_steps_differs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "partial.jsonl"
+            checkpoint.write_text(
+                json.dumps({
+                    "_meta": True,
+                    "split": "dev",
+                    "model": "m",
+                    "max_steps": 4,
+                    "system_prompt_sha256": agent_eval._system_prompt_sha256(),
+                }) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                agent_eval._validate_resume_meta(
+                    agent_eval.load_checkpoint(checkpoint)[0],
+                    model="m",
+                    max_steps=8,
+                    system_prompt_sha256=agent_eval._system_prompt_sha256(),
+                )
+            self.assertIn("max_steps", str(ctx.exception))
+
+
 class RateLimitMainTest(unittest.TestCase):
     def test_main_aborts_without_report_or_run_log(self):
         with tempfile.TemporaryDirectory() as tmp:

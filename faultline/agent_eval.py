@@ -10,6 +10,7 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -42,14 +43,75 @@ class RateLimitAbort(RuntimeError):
     """Raised when a provider 429 makes the eval run an invalid quality signal."""
 
 
+MAX_RATE_LIMIT_WAITS = 3
+MAX_RATE_LIMIT_WAIT_SECONDS = 90.0
+_RETRY_AFTER_RE = re.compile(
+    r"(?:try again in|retry after|retry in)\s*"
+    r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>ms|milliseconds?|s|sec|seconds?|m|min|minutes?)?",
+    re.IGNORECASE,
+)
+
+
 def _is_rate_limit_text(text: Any) -> bool:
     """Recognize OpenAI-compatible 429/rate-limit/quota error text."""
     message = str(text or "").lower()
     if "ratelimiterror" in message or "rate_limit_exceeded" in message:
         return True
-    return "429" in message and (
-        "rate limit" in message or "ratelimit" in message or "quota" in message
+    has_429 = "429" in message
+    has_limit_signal = (
+        "rate limit" in message
+        or "ratelimit" in message
+        or "quota" in message
+        or "per minute" in message
+        or "per day" in message
+        or "try again in" in message
+        or "retry after" in message
+        or "retry in" in message
+        or re.search(r"(?<![a-z0-9])(rpm|tpm|rpd|tpd)(?![a-z0-9])", message) is not None
     )
+    return has_429 and has_limit_signal
+
+
+def _is_daily_rate_limit_text(text: Any) -> bool:
+    """Daily/token-quota limits are not recoverable within an eval run."""
+    message = str(text or "").lower()
+    if "requests per day" in message or "tokens per day" in message:
+        return True
+    if "per day" in message and ("rpd" in message or "tpd" in message):
+        return True
+    if re.search(r"(?<![a-z0-9])(rpd|tpd)(?![a-z0-9])", message):
+        return True
+    return False
+
+
+def _is_retryable_rate_limit_text(text: Any) -> bool:
+    """Per-minute RPM/TPM limits can be retried after a short wait."""
+    if not _is_rate_limit_text(text) or _is_daily_rate_limit_text(text):
+        return False
+    message = str(text or "").lower()
+    if _RETRY_AFTER_RE.search(message):
+        return True
+    if re.search(r"(?<![a-z0-9])(rpm|tpm)(?![a-z0-9])", message):
+        return True
+    return "per minute" in message or "tokens per minute" in message or "requests per minute" in message
+
+
+def _retry_after_seconds(text: Any) -> float | None:
+    message = str(text or "")
+    match = _RETRY_AFTER_RE.search(message)
+    if not match:
+        return None
+    value = float(match.group("value"))
+    unit = (match.group("unit") or "s").lower()
+    if unit in ("ms", "msec", "msecs", "millisecond", "milliseconds"):
+        seconds = value / 1000.0
+    elif unit in ("m", "min", "mins", "minute", "minutes"):
+        seconds = value * 60.0
+    else:
+        seconds = value
+    if seconds < 0:
+        return None
+    return min(seconds, MAX_RATE_LIMIT_WAIT_SECONDS)
 
 
 def _is_rate_limit_result(result: Any) -> bool:
@@ -73,6 +135,86 @@ def _git_commit() -> str | None:
     if completed.returncode != 0:
         return None
     return completed.stdout.strip() or None
+
+
+def _system_prompt_sha256() -> str:
+    return hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+
+
+def _partial_report_path(report_path: Path | None, resume_path: Path | None = None) -> Path | None:
+    if resume_path is not None:
+        return resume_path
+    if report_path is None:
+        return None
+    if report_path.suffix:
+        return report_path.with_suffix(".partial.jsonl")
+    return report_path.with_name(report_path.name + ".partial.jsonl")
+
+
+def _checkpoint_meta(
+    *,
+    split: str,
+    model: str | None,
+    max_steps: int | None,
+    report_path: Path | None,
+) -> dict:
+    return {
+        "_meta": True,
+        "split": split,
+        "model": model,
+        "max_steps": max_steps,
+        "system_prompt_sha256": _system_prompt_sha256(),
+        "report_path": str(report_path) if report_path is not None else None,
+    }
+
+
+def _append_checkpoint_row(path: Path, row: dict, *, meta: dict | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if meta is not None and not path.exists():
+        with path.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(meta, ensure_ascii=False, default=str) + "\n")
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+
+
+def load_checkpoint(path: Path) -> tuple[dict, list[dict]]:
+    meta: dict = {}
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        if not isinstance(item, dict):
+            raise ValueError(f"invalid checkpoint row in {path}: {item!r}")
+        if item.get("_meta"):
+            meta = {k: v for k, v in item.items() if k != "_meta"}
+            continue
+        rows.append(item)
+    return meta, rows
+
+
+def _validate_resume_meta(
+    meta: dict,
+    *,
+    model: str | None,
+    max_steps: int | None,
+    system_prompt_sha256: str,
+) -> None:
+    expected = {
+        "model": model,
+        "max_steps": max_steps,
+        "system_prompt_sha256": system_prompt_sha256,
+    }
+    mismatches = []
+    for key, value in expected.items():
+        if meta.get(key) != value:
+            mismatches.append(
+                f"{key} expected {value!r}, found {meta.get(key)!r}"
+            )
+    if mismatches:
+        raise ValueError(
+            "refusing to resume partial run: " + "; ".join(mismatches)
+        )
 
 
 def _base_url_host() -> str | None:
@@ -618,6 +760,11 @@ def evaluate_agent(
     trace_dir: str | None = None,
     prices: dict | None = None,
     price_path: Path | None = None,
+    checkpoint_path: Path | None = None,
+    checkpoint_meta: dict | None = None,
+    completed_rows: list[dict] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    max_rate_limit_waits: int = MAX_RATE_LIMIT_WAITS,
 ) -> dict:
 
     if runner is None:
@@ -632,29 +779,68 @@ def evaluate_agent(
 
     index = _load_chunks_by_path(db_path)
     price_table = prices if prices is not None else _load_price_table(price_path)
-    rows: list[dict] = []
-    for case in cases:
-        try:
-            result = runner(case)
-        except Exception as exc:  # noqa: BLE001 - only rate limits abort the suite
-            message = f"{type(exc).__name__}: {exc}"
-            if _is_rate_limit_text(message):
-                raise RateLimitAbort(
-                    f"Provider rate limit reached on case {case.get('id', '?')}; "
-                    f"aborting after {len(rows)} completed case(s)."
-                ) from exc
-            rows.append(_runner_error_row(case, exc))
-            continue
-        if _is_rate_limit_result(result):
-            raise RateLimitAbort(
-                f"Provider rate limit reached on case {case.get('id', '?')}; "
+    rows: list[dict] = list(completed_rows or [])
+    completed_ids = {row.get("case_id") for row in rows}
+    pending_cases = [case for case in cases if case.get("id") not in completed_ids]
+    rate_limit_waits = 0
+
+    def _abort(case: dict, reason: str) -> None:
+        raise RateLimitAbort(
+            f"Provider rate limit reached on case {case.get('id', '?')} ({reason}); "
+            f"aborting after {len(rows)} completed case(s). "
+            f"Partial progress saved to {checkpoint_path}."
+            if checkpoint_path is not None
+            else (
+                f"Provider rate limit reached on case {case.get('id', '?')} ({reason}); "
                 f"aborting after {len(rows)} completed case(s)."
             )
-        row = score_case(case, result, judge, corpus=corpus, db_path=db_path, index=index)
-        token_usage = _token_usage_from_trace(getattr(result, "trace_path", None))
-        row["token_usage"] = token_usage
-        row["estimated_cost_usd"] = _estimate_cost_usd(token_usage, model, price_table)
-        rows.append(row)
+        )
+
+    for case in pending_cases:
+        while True:
+            try:
+                result = runner(case)
+            except Exception as exc:  # noqa: BLE001 - only rate limits abort/retry the suite
+                message = f"{type(exc).__name__}: {exc}"
+                if _is_daily_rate_limit_text(message):
+                    _abort(case, "daily limit")
+                if _is_retryable_rate_limit_text(message):
+                    if rate_limit_waits >= max_rate_limit_waits:
+                        _abort(case, f"per-minute limit after {rate_limit_waits} waits")
+                    wait = _retry_after_seconds(message)
+                    if wait is None:
+                        wait = 1.0
+                    rate_limit_waits += 1
+                    sleep(wait)
+                    continue
+                if _is_rate_limit_text(message):
+                    _abort(case, "rate limit")
+                rows.append(_runner_error_row(case, exc))
+                break
+
+            if _is_rate_limit_result(result):
+                message = str(getattr(result, "answer", ""))
+                if _is_daily_rate_limit_text(message):
+                    _abort(case, "daily limit")
+                if _is_retryable_rate_limit_text(message):
+                    if rate_limit_waits >= max_rate_limit_waits:
+                        _abort(case, f"per-minute limit after {rate_limit_waits} waits")
+                    wait = _retry_after_seconds(message)
+                    if wait is None:
+                        wait = 1.0
+                    rate_limit_waits += 1
+                    sleep(wait)
+                    continue
+                _abort(case, "rate limit")
+
+            row = score_case(case, result, judge, corpus=corpus, db_path=db_path, index=index)
+            token_usage = _token_usage_from_trace(getattr(result, "trace_path", None))
+            row["token_usage"] = token_usage
+            row["estimated_cost_usd"] = _estimate_cost_usd(token_usage, model, price_table)
+            rows.append(row)
+            if checkpoint_path is not None:
+                _append_checkpoint_row(checkpoint_path, row, meta=checkpoint_meta)
+            break
 
     return _aggregate(rows, split, max_steps, model=model, price_path=price_path)
 
@@ -1072,6 +1258,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Score a previously recorded JSON report with no LLM calls.",
     )
     parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Continue a partial live run from a .partial.jsonl checkpoint.",
+    )
+    parser.add_argument(
         "--no-judge",
         action="store_true",
         help="skip judge_rubric grading (no extra model calls)",
@@ -1115,7 +1307,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.resume and not args.resume.exists():
+        print(f"resume checkpoint not found: {args.resume}", file=sys.stderr)
+        return 2
+
     cases = load_cases(args.cases / args.split)
+    effective_model = args.model or default_model()
+    checkpoint_path = _partial_report_path(args.json, args.resume)
+    completed_rows: list[dict] = []
+    checkpoint_meta = _checkpoint_meta(
+        split=args.split,
+        model=effective_model,
+        max_steps=args.max_steps,
+        report_path=args.json,
+    )
+    if args.resume:
+        meta, completed_rows = load_checkpoint(args.resume)
+        _validate_resume_meta(
+            meta,
+            model=effective_model,
+            max_steps=args.max_steps,
+            system_prompt_sha256=_system_prompt_sha256(),
+        )
+        # Preserve the original report target metadata when resuming.
+        checkpoint_meta = {"_meta": True, **meta}
+        if "report_path" not in meta:
+            checkpoint_meta["report_path"] = str(args.json) if args.json is not None else None
+
     client = make_client()
     judge = None
     if not args.no_judge:
@@ -1130,12 +1348,17 @@ def main(argv: list[str] | None = None) -> int:
             client=client,
             corpus=args.corpus,
             db_path=args.db,
-            model=args.model,
+            model=effective_model,
             trace_dir=str(args.trace_dir) if args.trace_dir else None,
             price_path=args.prices,
+            checkpoint_path=checkpoint_path,
+            checkpoint_meta=checkpoint_meta,
+            completed_rows=completed_rows,
         )
     except RateLimitAbort as exc:
         print(f"aborted: {exc}", file=sys.stderr)
+        if checkpoint_path is not None:
+            print(f"partial checkpoint kept at {checkpoint_path}", file=sys.stderr)
         return 2
     print(format_agent_summary(report))
     if args.json:
@@ -1144,7 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"summary written to {md}")
     append_run_log(
         mode="live",
-        model=args.model or default_model(),
+        model=effective_model,
         max_steps=args.max_steps,
         split=args.split,
         pass_rate=report.get("pass_rate"),
