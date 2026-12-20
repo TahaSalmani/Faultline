@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project dependencies
+        run: python -m pip install .
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t .
+
+      - name: Build retrieval index
+        run: python -m faultline index
+
+      - name: Retrieval gate (dev recall@5 >= 0.82)
+        run: python scripts/ci_gates.py retrieval --db .faultline/index.db --cases evals --split dev --k 5 --min-recall 0.82
+
+      - name: Agent replay (no LLM/API calls)
+        run: python -m faultline.agent_eval --replay fixtures/replay/agent-dev-v1.json --split dev --no-judge --json reports/ci-replay.json
+
+      - name: Replay gate
+        run: python scripts/ci_gates.py replay --actual reports/ci-replay.json --recorded fixtures/replay/agent-dev-v1.json
