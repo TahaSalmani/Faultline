@@ -11,3 +11,5 @@ faultline-mcp = "faultline.mcp_server:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+[tool.setuptools]
+packages = ["faultline"]
