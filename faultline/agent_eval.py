@@ -88,6 +88,7 @@ def _base_url_host() -> str | None:
 
 def append_run_log(
     *,
+    mode: str,
     model: str | None,
     max_steps: int | None,
     split: str,
@@ -97,13 +98,17 @@ def append_run_log(
 ) -> dict:
     """Append one safe JSON line describing an eval run.
 
-    Only the base URL *host* is recorded. API keys, full URLs, and ``.env``
-    contents are never written to the run log.
+    ``mode`` is ``"live"`` for a real eval and ``"replay"`` for an offline
+    re-score. Only the base URL *host* is recorded. API keys, full URLs, and
+    ``.env`` contents are never written to the run log.
     """
+    if mode not in ("live", "replay"):
+        raise ValueError("mode must be 'live' or 'replay'")
     row = {
         "run_id": uuid.uuid4().hex,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit": _git_commit(),
+        "mode": mode,
         "model": model,
         "base_url_host": _base_url_host(),
         "max_steps": max_steps,
@@ -1099,6 +1104,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"report written to {args.json}")
             print(f"summary written to {md}")
         append_run_log(
+            mode="replay",
             model=args.model or report.get("model"),
             max_steps=report.get("max_steps")
             if report.get("max_steps") is not None
@@ -1137,6 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"report written to {args.json}")
         print(f"summary written to {md}")
     append_run_log(
+        mode="live",
         model=args.model or default_model(),
         max_steps=args.max_steps,
         split=args.split,

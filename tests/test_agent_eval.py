@@ -1133,6 +1133,7 @@ class RunLogTest(unittest.TestCase):
                         isoformat=lambda: "2026-12-15T00:00:00+00:00"
                     )
                     row = append_run_log(
+                        mode="live",
                         model="gpt-test",
                         max_steps=8,
                         split="dev",
@@ -1147,7 +1148,7 @@ class RunLogTest(unittest.TestCase):
             self.assertEqual(
                 set(saved),
                 {
-                    "run_id", "timestamp_utc", "git_commit", "model",
+                    "run_id", "timestamp_utc", "git_commit", "mode", "model",
                     "base_url_host", "max_steps", "temperature",
                     "system_prompt_sha256", "split", "pass_rate", "report_path",
                 },
@@ -1155,6 +1156,7 @@ class RunLogTest(unittest.TestCase):
             self.assertEqual(saved["run_id"], "run-123")
             self.assertEqual(saved["timestamp_utc"], "2026-12-15T00:00:00+00:00")
             self.assertEqual(saved["git_commit"], "deadbeef")
+            self.assertEqual(saved["mode"], "live")
             self.assertEqual(saved["model"], "gpt-test")
             self.assertEqual(saved["base_url_host"], "api.example.com")
             self.assertEqual(saved["max_steps"], 8)
@@ -1182,11 +1184,55 @@ class RunLogTest(unittest.TestCase):
             log_path = Path(tmp) / "runs.jsonl"
             with mock.patch.object(agent_eval.subprocess, "run", side_effect=OSError("no git")):
                 row = append_run_log(
-                    model="m", max_steps=8, split="dev", pass_rate=None,
-                    log_path=log_path,
+                    mode="live", model="m", max_steps=8, split="dev",
+                    pass_rate=None, log_path=log_path,
                 )
             self.assertIsNone(row["git_commit"])
             self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_cli_appends_live_and_replay_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "runs.jsonl"
+            replay_path = Path(tmp) / "old.json"
+            replay_path.write_text(
+                json.dumps(
+                    {"split": "dev", "max_steps": 6, "model": "m", "results": []}
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "load_cases", return_value=[]),
+                mock.patch.object(agent_eval, "make_client", return_value=object()),
+                mock.patch.object(
+                    agent_eval,
+                    "evaluate_agent",
+                    return_value={"pass_rate": 0.0, "split": "dev", "max_steps": 6},
+                ),
+                mock.patch.object(agent_eval, "format_agent_summary", return_value=""),
+                mock.patch.object(agent_eval, "write_agent_report"),
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch.object(
+                    agent_eval,
+                    "append_run_log",
+                    wraps=agent_eval.append_run_log,
+                ) as append,
+                mock.patch("builtins.print"),
+            ):
+                agent_eval.main(["--split", "dev", "--no-judge"])
+                self.assertEqual(append.call_args.kwargs["mode"], "live")
+
+                append.reset_mock()
+                agent_eval.main(
+                    ["--replay", str(replay_path), "--split", "dev", "--no-judge"]
+                )
+                self.assertEqual(append.call_args.kwargs["mode"], "replay")
+
+            rows = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual([row["mode"] for row in rows], ["live", "replay"])
 
 
 if __name__ == "__main__":
