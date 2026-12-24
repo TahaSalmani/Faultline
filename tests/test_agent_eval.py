@@ -1420,5 +1420,143 @@ class RunLogTest(unittest.TestCase):
             self.assertEqual([row["mode"] for row in rows], ["live", "replay"])
 
 
+class CaseIdsSubsetTest(unittest.TestCase):
+    CASES = [
+        make_case("qa-001", "docs_qa"),
+        make_case("inc-001"),
+        make_case("adv-001", "adversarial"),
+    ]
+
+    def test_case_ids_runs_only_selected_cases_and_marks_subset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "reports" / "subset.json"
+            log_path = Path(tmp) / "runs.jsonl"
+            db_path = Path(tmp) / "missing.db"
+            seen = []
+
+            def runner(case):
+                seen.append(case["id"])
+                return make_result(answer="ok")
+
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "load_cases", return_value=self.CASES),
+                mock.patch.object(agent_eval, "make_client", return_value=object()),
+                mock.patch.object(agent_eval, "make_agent_runner", return_value=runner),
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch("builtins.print"),
+            ):
+                rc = agent_eval.main([
+                    "--split", "dev",
+                    "--case-ids", "inc-001, qa-001, qa-001",
+                    "--json", str(out_path),
+                    "--no-judge",
+                    "--db", str(db_path),
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, ["qa-001", "inc-001"])
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["subset"])
+            self.assertEqual(report["case_ids"], ["qa-001", "inc-001"])
+            self.assertEqual(report["cases"], 2)
+            markdown = out_path.with_suffix(".md").read_text(encoding="utf-8")
+            self.assertIn("Partial run", markdown)
+            self.assertIn("not comparable to a full run", markdown)
+            self.assertIn("qa-001, inc-001", markdown)
+            log_row = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertTrue(log_row["subset"])
+            self.assertEqual(log_row["case_ids"], ["qa-001", "inc-001"])
+
+    def test_unknown_or_empty_case_ids_rejected(self):
+        for raw in ("qa-999", "qa-001,qa-999", "", "qa-001,,inc-001"):
+            with self.subTest(raw=raw):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_path = Path(tmp) / "subset.json"
+                    log_path = Path(tmp) / "runs.jsonl"
+                    with (
+                        mock.patch.object(agent_eval, "configure_console"),
+                        mock.patch.object(agent_eval, "load_cases", return_value=self.CASES),
+                        mock.patch.object(
+                            agent_eval, "make_client",
+                            side_effect=AssertionError("should not create client"),
+                        ),
+                        mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                        mock.patch("builtins.print"),
+                    ):
+                        rc = agent_eval.main([
+                            "--split", "dev", "--case-ids", raw,
+                            "--json", str(out_path), "--no-judge",
+                        ])
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(out_path.exists())
+                    self.assertFalse(log_path.exists())
+
+    def test_case_ids_rejected_in_replay_mode(self):
+        replay_path = REPO_ROOT / "fixtures" / "replay" / "agent-dev-v1.json"
+        with mock.patch("builtins.print"):
+            rc = agent_eval.main([
+                "--replay", str(replay_path), "--case-ids", "qa-001", "--no-judge",
+            ])
+        self.assertEqual(rc, 2)
+
+    def test_subset_refuses_baseline_filenames(self):
+        for name in ("baseline.json", "BASELINE.json"):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_path = Path(tmp) / name
+                    log_path = Path(tmp) / "runs.jsonl"
+                    with (
+                        mock.patch.object(agent_eval, "configure_console"),
+                        mock.patch.object(agent_eval, "load_cases", return_value=self.CASES),
+                        mock.patch.object(
+                            agent_eval, "make_client",
+                            side_effect=AssertionError("should not create client"),
+                        ),
+                        mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                        mock.patch("builtins.print"),
+                    ):
+                        rc = agent_eval.main([
+                            "--split", "dev", "--case-ids", "qa-001",
+                            "--json", str(out_path), "--no-judge",
+                        ])
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(out_path.exists())
+                    self.assertFalse(out_path.with_suffix(".md").exists())
+                    self.assertFalse(out_path.with_suffix(".partial.jsonl").exists())
+                    self.assertFalse(log_path.exists())
+
+    def test_replay_and_ci_gate_are_unaffected(self):
+        from scripts import ci_gates
+
+        replay_path = REPO_ROOT / "fixtures" / "replay" / "agent-dev-v1.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "replay.json"
+            log_path = Path(tmp) / "runs.jsonl"
+            db_path = Path(tmp) / "index.db"
+            build_index(CORPUS, db_path)
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch("builtins.print"),
+            ):
+                rc = agent_eval.main([
+                    "--replay", str(replay_path),
+                    "--json", str(out_path),
+                    "--no-judge",
+                    "--db", str(db_path),
+                ])
+                self.assertEqual(rc, 0)
+                passed = ci_gates.replay_gate(
+                    actual_path=out_path, recorded_path=replay_path
+                )
+            self.assertTrue(passed)
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertNotIn("subset", report)
+            self.assertNotIn("case_ids", report)
+            log_row = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertNotIn("subset", log_row)
+
+
 if __name__ == "__main__":
     unittest.main()

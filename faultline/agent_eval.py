@@ -157,8 +157,9 @@ def _checkpoint_meta(
     model: str | None,
     max_steps: int | None,
     report_path: Path | None,
+    subset_case_ids: list[str] | None = None,
 ) -> dict:
-    return {
+    meta = {
         "_meta": True,
         "split": split,
         "model": model,
@@ -166,6 +167,10 @@ def _checkpoint_meta(
         "system_prompt_sha256": _system_prompt_sha256(),
         "report_path": str(report_path) if report_path is not None else None,
     }
+    if subset_case_ids is not None:
+        meta["subset"] = True
+        meta["case_ids"] = list(subset_case_ids)
+    return meta
 
 
 def _append_checkpoint_row(path: Path, row: dict, *, meta: dict | None = None) -> None:
@@ -199,6 +204,7 @@ def _validate_resume_meta(
     model: str | None,
     max_steps: int | None,
     system_prompt_sha256: str,
+    subset_case_ids: list[str] | None = None,
 ) -> None:
     expected = {
         "model": model,
@@ -210,6 +216,11 @@ def _validate_resume_meta(
         if meta.get(key) != value:
             mismatches.append(
                 f"{key} expected {value!r}, found {meta.get(key)!r}"
+            )
+    if subset_case_ids is not None or meta.get("case_ids") is not None:
+        if meta.get("case_ids") != subset_case_ids:
+            mismatches.append(
+                f"case_ids expected {subset_case_ids!r}, found {meta.get('case_ids')!r}"
             )
     if mismatches:
         raise ValueError(
@@ -237,6 +248,8 @@ def append_run_log(
     pass_rate: Any,
     report_path: Path | None = None,
     log_path: Path | None = None,
+    subset: bool = False,
+    case_ids: list[str] | None = None,
 ) -> dict:
     """Append one safe JSON line describing an eval run.
 
@@ -262,6 +275,9 @@ def append_run_log(
         "pass_rate": pass_rate,
         "report_path": str(report_path) if report_path is not None else None,
     }
+    if subset or case_ids is not None:
+        row["subset"] = True
+        row["case_ids"] = list(case_ids or [])
     path = Path(log_path) if log_path is not None else DEFAULT_RUN_LOG
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
@@ -1014,6 +1030,13 @@ def format_agent_summary(report: dict) -> str:
         f"split={report['split']}  cases={report['cases']}  "
         f"passed={report['passed']} ({report['pass_rate']:.2f})",
     ]
+    if report.get("subset"):
+        lines.insert(
+            0,
+            "partial run (case subset): "
+            f"{', '.join(report.get('case_ids') or [])} - "
+            "not comparable to a full run",
+        )
     for kind, bucket in sorted(report["by_kind"].items()):
         lines.append(
             f"  {kind:<12} n={bucket['cases']:<3} pass={bucket['pass_rate']:.2f}"
@@ -1065,6 +1088,16 @@ def format_agent_markdown(report: dict) -> str:
     lines = [
         f"# Faultline agent eval ({report.get('split', 'custom')})",
         "",
+    ]
+    if report.get("subset"):
+        lines.extend(
+            [
+                "> **Partial run (case subset):** this is not comparable to a full run.",
+                f"> Case IDs: {', '.join(report.get('case_ids') or [])}",
+                "",
+            ]
+        )
+    lines.extend([
         "## Summary",
         "",
         f"- Cases: {report.get('cases', 0)}",
@@ -1094,7 +1127,7 @@ def format_agent_markdown(report: dict) -> str:
         "",
         "| check | evaluated | failed | pass_rate |",
         "|---|---:|---:|---:|",
-    ]
+    ])
     for name, check in sorted((report.get("checks") or {}).items()):
         lines.append(
             f"| {name} | {check.get('evaluated', 0)} | {check.get('failed', 0)} | {check.get('pass_rate')} |"
@@ -1232,6 +1265,41 @@ def evaluate_replay(
 
 
 
+def parse_case_ids(raw: str | None) -> list[str] | None:
+    """Parse a comma-separated ``--case-ids`` value into unique ids."""
+    if raw is None:
+        return None
+    ids: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        cid = part.strip()
+        if not cid:
+            raise ValueError("empty case id in --case-ids")
+        if cid not in seen:
+            seen.add(cid)
+            ids.append(cid)
+    if not ids:
+        raise ValueError("--case-ids must contain at least one id")
+    return ids
+
+
+def select_cases(cases: list[dict], case_ids: list[str] | None) -> list[dict]:
+    """Keep only requested case ids (in split order), rejecting unknown ids."""
+    if case_ids is None:
+        return cases
+    known = {case.get("id") for case in cases}
+    unknown = [cid for cid in case_ids if cid not in known]
+    if unknown:
+        raise ValueError(f"unknown case id(s) for split: {', '.join(unknown)}")
+    wanted = set(case_ids)
+    return [case for case in cases if case.get("id") in wanted]
+
+
+def _is_baseline_name(path: Path | None) -> bool:
+    """True for output files named ``baseline.*`` (including partial checkpoints)."""
+    return path is not None and path.name.lower().startswith("baseline.")
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_console()
     parser = argparse.ArgumentParser(
@@ -1264,6 +1332,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Continue a partial live run from a .partial.jsonl checkpoint.",
     )
     parser.add_argument(
+        "--case-ids",
+        default=None,
+        help="Comma-separated case ids to run from the chosen split (subset run).",
+    )
+    parser.add_argument(
         "--no-judge",
         action="store_true",
         help="skip judge_rubric grading (no extra model calls)",
@@ -1274,7 +1347,16 @@ def main(argv: list[str] | None = None) -> int:
 
     load_dotenv()
 
+    try:
+        requested_ids = parse_case_ids(args.case_ids)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
     if args.replay:
+        if requested_ids is not None:
+            print("--case-ids is only supported for live runs", file=sys.stderr)
+            return 2
         replay_report = load_replay_report(args.replay)
         cases = load_cases(args.cases / args.split)
         judge = None
@@ -1312,14 +1394,32 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cases = load_cases(args.cases / args.split)
-    effective_model = args.model or default_model()
+    try:
+        filtered_cases = select_cases(cases, requested_ids)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    subset_case_ids = [case["id"] for case in filtered_cases] if requested_ids is not None else None
+
     checkpoint_path = _partial_report_path(args.json, args.resume)
+    if subset_case_ids is not None and (
+        _is_baseline_name(args.json) or _is_baseline_name(checkpoint_path)
+    ):
+        print(
+            "refusing to write a subset run to a baseline.* file; "
+            "choose a different --json path",
+            file=sys.stderr,
+        )
+        return 2
+
+    effective_model = args.model or default_model()
     completed_rows: list[dict] = []
     checkpoint_meta = _checkpoint_meta(
         split=args.split,
         model=effective_model,
         max_steps=args.max_steps,
         report_path=args.json,
+        subset_case_ids=subset_case_ids,
     )
     if args.resume:
         meta, completed_rows = load_checkpoint(args.resume)
@@ -1328,6 +1428,7 @@ def main(argv: list[str] | None = None) -> int:
             model=effective_model,
             max_steps=args.max_steps,
             system_prompt_sha256=_system_prompt_sha256(),
+            subset_case_ids=subset_case_ids,
         )
         # Preserve the original report target metadata when resuming.
         checkpoint_meta = {"_meta": True, **meta}
@@ -1341,7 +1442,7 @@ def main(argv: list[str] | None = None) -> int:
         judge = make_cached_judge(make_llm_judge(client, judge_model), judge_model, args.judge_cache)
     try:
         report = evaluate_agent(
-            cases,
+            filtered_cases,
             judge=judge,
             split=args.split,
             max_steps=args.max_steps,
@@ -1360,6 +1461,9 @@ def main(argv: list[str] | None = None) -> int:
         if checkpoint_path is not None:
             print(f"partial checkpoint kept at {checkpoint_path}", file=sys.stderr)
         return 2
+    if subset_case_ids is not None:
+        report["subset"] = True
+        report["case_ids"] = list(subset_case_ids)
     print(format_agent_summary(report))
     if args.json:
         md = write_agent_report(report, args.json)
@@ -1372,6 +1476,8 @@ def main(argv: list[str] | None = None) -> int:
         split=args.split,
         pass_rate=report.get("pass_rate"),
         report_path=args.json,
+        subset=subset_case_ids is not None,
+        case_ids=subset_case_ids,
     )
     return 0
 
