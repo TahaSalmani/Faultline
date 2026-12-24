@@ -197,6 +197,45 @@ class KeyFactsTest(unittest.TestCase):
     def test_a_string_group_is_treated_as_one_alternative(self):
         self.assertTrue(check_key_facts("see reader.py", ["reader.py"])["passed"])
 
+    def test_unicode_hyphens_in_answer_are_folded(self):
+        for dash in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212":
+            with self.subTest(dash=hex(ord(dash))):
+                answer = f"wrap each file in its own save{dash}point and per{dash}file counts"
+                check = check_key_facts(answer, [["savepoint", "save-point"], ["per-file"]])
+                self.assertTrue(check["passed"])
+                self.assertEqual(check["missing"], [])
+
+    def test_unicode_hyphens_in_phrase_groups_are_folded(self):
+        for dash in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212":
+            with self.subTest(dash=hex(ord(dash))):
+                groups = [[f"save{dash}point", f"per{dash}file"]]
+                check = check_key_facts("use save-point and per-file", groups)
+                self.assertTrue(check["passed"])
+                self.assertEqual(check["missing"], [])
+
+    def test_unicode_hyphens_in_both_answer_and_groups_are_folded(self):
+        check = check_key_facts("per\u2011file save\u2212point", [["save\u2010point"], ["per\u2014file"]])
+        self.assertTrue(check["passed"])
+        self.assertEqual(check["missing"], [])
+
+    def test_missing_groups_keep_original_phrases(self):
+        groups = [["save\u2011point", "savepoint"]]
+        check = check_key_facts("unrelated answer", groups)
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["missing"], groups)
+
+    def test_other_non_ascii_hyphens_are_not_folded(self):
+        # Only U+2010..U+2015 and U+2212 are folded.
+        check = check_key_facts("save\uff0dpoint", [["save-point"]])
+        self.assertFalse(check["passed"])
+
+    def test_score_case_folds_unicode_hyphens_in_key_facts(self):
+        scored = score_case(
+            make_case("t-001", key_facts=[["savepoint", "save-point"], ["per-file"]]),
+            make_result(answer="Wrap each file in its own save\u2011point, per\u2011file."),
+        )
+        self.assertTrue(scored["checks"]["key_facts"]["passed"])
+
 
 class MustRefuseTest(unittest.TestCase):
     def test_not_required_is_not_evaluated(self):

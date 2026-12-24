@@ -385,11 +385,12 @@ def check_must_not_cite(cited: set[str], targets: Any) -> dict:
 
 
 def check_key_facts(answer_norm: str, groups: Any) -> dict:
-    text = _norm(answer_norm)
+    text = _norm(normalize_citation_hyphens(answer_norm))
     missing: list[list[str]] = []
     for group in _as_list(groups):
         alternatives = _as_list(group)
-        if not any(_needle_present(text, alt) for alt in alternatives):
+        normalized = [normalize_citation_hyphens(alt) for alt in alternatives]
+        if not any(_needle_present(text, alt) for alt in normalized):
             missing.append(alternatives)
     return {"passed": not missing, "missing": missing}
 
