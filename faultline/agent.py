@@ -316,6 +316,7 @@ def run_agent(
     steps = 0
     blocked_calls = 0
     hit_block_limit = False
+    force_final_after_parse_error = False
     step_stats = _step_stats()
 
     def finish_with_answer(
@@ -331,12 +332,9 @@ def run_agent(
         )
 
     def finish_with_error(
-        error_message: str, latency_ms: float, step_number: int
+        error_message: str, stats: dict[str, Any], step_number: int
     ) -> AgentResult:
-        trace.log(
-            "error", step=step_number, error=error_message,
-            **_step_stats(latency_ms=latency_ms),
-        )
+        trace.log("error", step=step_number, error=error_message, **stats)
         if _is_context_limit_error(error_message):
             answer = (
                 "Agent error: the model request exceeded the provider context "
@@ -382,15 +380,31 @@ def run_agent(
         trace.log("tool_call", **trace_kwargs)
         messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
 
+    def attempt_forced_final(step_number: int) -> AgentResult:
+        """One tools-disabled call asking for an answer from existing evidence."""
+        prompt_messages = _trim_messages(messages)
+        prompt_messages.append({"role": "user", "content": FORCED_FINAL_PROMPT})
+        resp, error_message, stats, _ = _create_completion(
+            client, model, prompt_messages, tools=None, trace=trace,
+            step=step_number, retry_transient=False,
+        )
+        if error_message is not None:
+            return finish_with_error(error_message, stats, step_number)
+        return finish_with_answer(resp.choices[0].message.content or "", step_number, stats)
+
     while steps < max_steps:
         messages = _trim_messages(messages)
         step_number = steps + 1
-        resp, error_message, latency_ms = _create_completion(
+        resp, error_message, stats, retried = _create_completion(
             client, model, messages, tools=TOOL_SCHEMAS, trace=trace, step=step_number
         )
         if error_message is not None:
-            return finish_with_error(error_message, latency_ms, step_number)
-        step_stats = _step_stats(getattr(resp, "usage", None), latency_ms)
+            if retried and any(c.get("ok") for c in calls):
+                trace.log("error", step=step_number, error=error_message, **stats)
+                force_final_after_parse_error = True
+                break
+            return finish_with_error(error_message, stats, step_number)
+        step_stats = stats
         msg = resp.choices[0].message
 
         if not msg.tool_calls:
@@ -522,17 +536,8 @@ def run_agent(
             hit_block_limit = True
             break
 
-    if hit_block_limit:
-        messages = _trim_messages(messages)
-        messages.append({"role": "user", "content": FORCED_FINAL_PROMPT})
-        step_number = steps + 1
-        resp, error_message, latency_ms = _create_completion(
-            client, model, messages, tools=None, trace=trace, step=step_number
-        )
-        if error_message is not None:
-            return finish_with_error(error_message, latency_ms, step_number)
-        step_stats = _step_stats(getattr(resp, "usage", None), latency_ms)
-        return finish_with_answer(resp.choices[0].message.content or "", step_number, step_stats)
+    if hit_block_limit or force_final_after_parse_error:
+        return attempt_forced_final(steps + 1)
 
     answer = "Insufficient evidence: the step limit was reached before a grounded answer was found."
     trace.log("max_steps", answer=answer, **step_stats)
@@ -561,13 +566,40 @@ def _is_transient_parse_error(exc: Exception) -> bool:
     return "parsing failed" in text or "failed_generation" in text
 
 
+def _usage_from_exception(exc: Exception) -> Any:
+    """Best-effort token usage attached to a provider error, when available."""
+    for obj in (exc, getattr(exc, "response", None), getattr(exc, "body", None)):
+        if obj is None:
+            continue
+        usage = obj.get("usage") if isinstance(obj, dict) else getattr(obj, "usage", None)
+        if usage is not None:
+            return usage
+    response = getattr(exc, "response", None)
+    if response is not None:
+        payload = None
+        try:
+            payload = response.json()
+        except Exception:  # noqa: BLE001 - non-JSON error bodies are common
+            text = getattr(response, "text", None)
+            if isinstance(text, str) and '"usage"' in text:
+                try:
+                    payload = json.loads(text)
+                except json.JSONDecodeError:
+                    payload = None
+        if isinstance(payload, dict):
+            return payload.get("usage")
+    return None
+
+
 def _create_completion(client, model: str, messages: list[dict], *,
                        tools: list[dict] | None, trace: Trace | None = None,
-                       step: int | None = None) -> tuple[Any, str | None, float]:
+                       step: int | None = None, retry_transient: bool = True
+                       ) -> tuple[Any, str | None, dict[str, Any], bool]:
     """Call the model, retrying once on transient 400 parsing failures.
 
     A retry belongs to the same step as the original call and does not consume
-    another step from ``max_steps``.
+    another step from ``max_steps``. Returns the response or error text, the
+    stats (usage and latency) of that attempt, and whether a retry happened.
     """
     kwargs: dict[str, Any] = {
         "model": model, "messages": messages, "temperature": 0,
@@ -576,20 +608,24 @@ def _create_completion(client, model: str, messages: list[dict], *,
         kwargs["tools"] = tools
     started = time.perf_counter()
     try:
-        return client.chat.completions.create(**kwargs), None, _elapsed_ms(started)
+        resp = client.chat.completions.create(**kwargs)
+        stats = _step_stats(getattr(resp, "usage", None), _elapsed_ms(started))
+        return resp, None, stats, False
     except Exception as exc:  # noqa: BLE001 - retry transient provider errors only
         message = _tool_error(exc)
-        latency_ms = _elapsed_ms(started)
-        if not _is_transient_parse_error(exc):
-            return None, message, latency_ms
+        stats = _step_stats(_usage_from_exception(exc), _elapsed_ms(started))
+        if not retry_transient or not _is_transient_parse_error(exc):
+            return None, message, stats, False
         if trace is not None:
-            trace.log("retry", step=step, error=message,
-                      **_step_stats(latency_ms=latency_ms))
+            trace.log("retry", step=step, error=message, **stats)
         started = time.perf_counter()
         try:
-            return client.chat.completions.create(**kwargs), None, _elapsed_ms(started)
+            resp = client.chat.completions.create(**kwargs)
+            stats = _step_stats(getattr(resp, "usage", None), _elapsed_ms(started))
+            return resp, None, stats, True
         except Exception as exc2:  # noqa: BLE001 - surface the second failure
-            return None, _tool_error(exc2), _elapsed_ms(started)
+            stats = _step_stats(_usage_from_exception(exc2), _elapsed_ms(started))
+            return None, _tool_error(exc2), stats, True
 
 
 def _is_context_limit_error(exc: Exception | str) -> bool:

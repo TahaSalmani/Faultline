@@ -963,5 +963,127 @@ class GuardBlocksAndCompactionTest(PatchDotenvMixin, unittest.TestCase):
         self.assertIn("context limit", result.answer.lower())
 
 
+class TransientParseFallbackTest(PatchDotenvMixin, unittest.TestCase):
+    TOOLS = {
+        "search_docs": lambda a: {
+            "hits": [{
+                "citation": "docs/a.md#fix", "path": "docs/a.md",
+                "heading": "Fix", "preview": "Fix text.",
+            }]
+        },
+    }
+
+    @staticmethod
+    def transient(usage=None):
+        err = RuntimeError(
+            "BadRequestError: Error code: 400 - Parsing failed. The model generated "
+            "output that could not be parsed. See 'failed_generation' for more details."
+        )
+        if usage is not None:
+            err.response = SimpleNamespace(json=lambda: {"usage": usage})
+        return err
+
+    def test_second_transient_failure_with_tool_result_forces_final_answer(self):
+        client = fake_client(
+            FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "q"})]),
+            self.transient(),
+            self.transient(),
+            final("See docs/a.md#fix."),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools=self.TOOLS, max_steps=8, trace_dir=tmp
+            )
+            events = [
+                json.loads(line)
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(result.answer, "See docs/a.md#fix.")
+        self.assertEqual(result.cited, {"docs/a.md#fix"})
+        self.assertEqual(result.unsupported_citations, set())
+        self.assertEqual([e["event"] for e in events], ["start", "tool_call", "retry", "error", "final"])
+        calls = client.chat.completions.calls
+        self.assertEqual(len(calls), 4)
+        self.assertIn("tools", calls[0])
+        self.assertNotIn("tools", calls[-1])
+        self.assertEqual(calls[-1]["messages"][-1]["content"], agent.FORCED_FINAL_PROMPT)
+
+    def test_failed_forced_final_after_transient_failure_returns_plain_error(self):
+        forced_usage = {"prompt_tokens": 90, "completion_tokens": 9, "total_tokens": 99}
+        client = fake_client(
+            FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "q"})]),
+            self.transient(),
+            self.transient(),
+            self.transient(forced_usage),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools=self.TOOLS, max_steps=8, trace_dir=tmp
+            )
+            events = [
+                json.loads(line)
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertEqual(result.steps, 2)
+        self.assertIn("docs/a.md#fix", result.retrieved)
+        self.assertIn("Parsing failed", result.answer)
+        self.assertNotIn("docs/a.md#fix", result.answer)
+        self.assertEqual(result.cited, set())
+        self.assertEqual([e["event"] for e in events], ["start", "tool_call", "retry", "error", "error"])
+        # Only one forced-final call: no retry on the tools-disabled call.
+        calls = client.chat.completions.calls
+        self.assertEqual(len(calls), 4)
+        self.assertNotIn("tools", calls[-1])
+        self.assertEqual(calls[-1]["messages"][-1]["content"], agent.FORCED_FINAL_PROMPT)
+        last_error = events[-1]
+        self.assertEqual(last_error["prompt_tokens"], 90)
+        self.assertEqual(last_error["completion_tokens"], 9)
+        self.assertEqual(last_error["total_tokens"], 99)
+        self.assertIsInstance(last_error["latency_ms"], (int, float))
+
+    def test_no_tool_results_does_not_force_final_on_second_failure(self):
+        client = fake_client(self.transient(), self.transient())
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools=self.TOOLS, max_steps=8, trace_dir=tmp
+            )
+            events = [
+                json.loads(line)["event"]
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            ]
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertEqual(len(client.chat.completions.calls), 2)
+        self.assertEqual(events, ["start", "retry", "error"])
+        self.assertIn("Parsing failed", result.answer)
+        self.assertNotIn("docs/", result.answer)
+
+    def test_retry_and_error_events_record_usage_and_latency(self):
+        first_usage = {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}
+        second_usage = {"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22}
+        client = fake_client(
+            self.transient(first_usage), self.transient(second_usage)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools={}, max_steps=8, trace_dir=tmp
+            )
+            events = {
+                json.loads(line)["event"]: json.loads(line)
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            }
+
+        for name, usage in (("retry", first_usage), ("error", second_usage)):
+            with self.subTest(event=name):
+                self.assertEqual(events[name]["prompt_tokens"], usage["prompt_tokens"])
+                self.assertEqual(events[name]["completion_tokens"], usage["completion_tokens"])
+                self.assertEqual(events[name]["total_tokens"], usage["total_tokens"])
+                self.assertIsInstance(events[name]["latency_ms"], (int, float))
+
+
 if __name__ == "__main__":
     unittest.main()
