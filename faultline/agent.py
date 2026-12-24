@@ -83,10 +83,17 @@ TOOL_SCHEMAS = [
 ]
 
 MAX_TOOL_CHARS = 6000
-MAX_TOOL_CONTEXT_CHARS = 1200
+MAX_TOOL_CONTEXT_CHARS = 2500
+MAX_SEARCH_HITS = 5
+MAX_SEARCH_PREVIEW_CHARS = 400
 MAX_SEARCH_CALLS = 4
 MAX_READ_CALLS = 3
+MAX_BLOCKED_CALLS = 3
 MAX_CONTEXT_MESSAGES = 14
+FORCED_FINAL_PROMPT = (
+    "Tool use is disabled. Answer from the evidence you already have, "
+    "or state that the evidence is insufficient."
+)
 CITATION_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:md|py|txt|log|yaml|json)(?:#[A-Za-z0-9_-]+)?")
 WORD_RE = re.compile(r"[a-z0-9]+")
 # U+2010..U+2015 and U+2212 are typographic hyphens that models emit inside
@@ -306,57 +313,88 @@ def run_agent(
     seen_reads: set[tuple[str, int, int | None]] = set()
     search_calls = 0
     read_calls = 0
+    steps = 0
+    blocked_calls = 0
+    hit_block_limit = False
+    step_stats = _step_stats()
 
-    for step in range(1, max_steps + 1):
+    def finish_with_answer(
+        answer: str, step_number: int, stats: dict[str, Any]
+    ) -> AgentResult:
+        cited = extract_citations(answer)
+        trace.log("final", step=step_number, answer=answer, **stats)
+        return AgentResult(
+            answer=answer, stopped_reason="final", steps=step_number, tool_calls=calls,
+            retrieved=retrieved, cited=cited,
+            unsupported_citations=_unsupported(cited, retrieved),
+            trace_path=str(trace.path) if trace.path else None,
+        )
+
+    def finish_with_error(
+        error_message: str, latency_ms: float, step_number: int
+    ) -> AgentResult:
+        trace.log(
+            "error", step=step_number, error=error_message,
+            **_step_stats(latency_ms=latency_ms),
+        )
+        if _is_context_limit_error(error_message):
+            answer = (
+                "Agent error: the model request exceeded the provider context "
+                "limit before a grounded answer was produced."
+            )
+        else:
+            answer = (
+                "Agent error: the model call failed before a grounded "
+                f"answer was produced ({error_message})."
+            )
+        return AgentResult(
+            answer=answer, stopped_reason="error", steps=step_number,
+            tool_calls=calls, retrieved=retrieved,
+            trace_path=str(trace.path) if trace.path else None,
+        )
+
+    def record_block(c, kind: str, result: dict, step_number: int,
+                     stats: dict[str, Any], *, duplicate: bool = False) -> None:
+        nonlocal blocked_calls
+        blocked_calls += 1
+        text = _result_for_context(c.function.name, result)
+        entry = {
+            "step": step_number,
+            "name": c.function.name,
+            "arguments": c.function.arguments,
+            "ok": False,
+            "blocked": kind,
+        }
+        if duplicate:
+            entry["duplicate"] = True
+        calls.append(entry)
+        trace_kwargs = {
+            "step": step_number,
+            "name": c.function.name,
+            "arguments": c.function.arguments,
+            "ok": False,
+            "blocked": kind,
+            "result_preview": text[:300],
+            **stats,
+        }
+        if duplicate:
+            trace_kwargs["duplicate"] = True
+        trace.log("tool_call", **trace_kwargs)
+        messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+
+    while steps < max_steps:
         messages = _trim_messages(messages)
-        started = time.perf_counter()
-        try:
-            resp = client.chat.completions.create(
-                model=model, messages=messages, tools=TOOL_SCHEMAS, temperature=0
-            )
-        except Exception as exc:  # noqa: BLE001 - surface the failure, keep the trace
-            message = _tool_error(exc)
-            trace.log(
-                "error", step=step, error=message,
-                **_step_stats(latency_ms=_elapsed_ms(started)),
-            )
-            if _is_context_limit_error(exc):
-                answer = (
-                    "Agent error: the model request exceeded the provider context "
-                    "limit before a grounded answer was produced."
-                )
-                return AgentResult(
-                    answer=answer,
-                    stopped_reason="error",
-                    steps=step,
-                    tool_calls=calls,
-                    retrieved=retrieved,
-                    trace_path=str(trace.path) if trace.path else None,
-                )
-            return AgentResult(
-                answer=(
-                    "Agent error: the model call failed before a grounded "
-                    f"answer was produced ({message})."
-                ),
-                stopped_reason="error",
-                steps=step,
-                tool_calls=calls,
-                retrieved=retrieved,
-                trace_path=str(trace.path) if trace.path else None,
-            )
-        step_stats = _step_stats(getattr(resp, "usage", None), _elapsed_ms(started))
+        step_number = steps + 1
+        resp, error_message, latency_ms = _create_completion(
+            client, model, messages, tools=TOOL_SCHEMAS, trace=trace, step=step_number
+        )
+        if error_message is not None:
+            return finish_with_error(error_message, latency_ms, step_number)
+        step_stats = _step_stats(getattr(resp, "usage", None), latency_ms)
         msg = resp.choices[0].message
 
         if not msg.tool_calls:
-            answer = msg.content or ""
-            cited = extract_citations(answer)
-            trace.log("final", step=step, answer=answer, **step_stats)
-            return AgentResult(
-                answer=answer, stopped_reason="final", steps=step, tool_calls=calls,
-                retrieved=retrieved, cited=cited,
-                unsupported_citations=_unsupported(cited, retrieved),
-                trace_path=str(trace.path) if trace.path else None,
-            )
+            return finish_with_answer(msg.content or "", step_number, step_stats)
 
         messages.append({
             "role": "assistant",
@@ -368,37 +406,33 @@ def run_agent(
             ],
         })
 
+        executed = False
+        stop_tools = blocked_calls >= MAX_BLOCKED_CALLS
         for c in msg.tool_calls:
+            if stop_tools:
+                result = {"error": "tool execution stopped after 3 blocked calls"}
+                text = _result_for_context(c.function.name, result)
+                calls.append({"step": step_number, "name": c.function.name,
+                              "arguments": c.function.arguments, "ok": False})
+                trace.log("tool_call", step=step_number, name=c.function.name,
+                          arguments=c.function.arguments, ok=False,
+                          result_preview=text[:300], **step_stats)
+                messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                continue
+
             raw_args = c.function.arguments or ""
             call_key = (c.function.name, raw_args)
             parsed_args: dict[str, Any] | None = None
             if call_key in seen_tool_calls:
-                result = {
-                    "error": "duplicate tool call blocked: same tool and arguments already used",
-                    "name": c.function.name,
-                }
-                ok = False
-                text = _result_for_context(c.function.name, result)
-                calls.append(
+                record_block(
+                    c, "duplicate_tool_call",
                     {
-                        "step": step,
+                        "error": "duplicate tool call blocked: same tool and arguments already used",
                         "name": c.function.name,
-                        "arguments": c.function.arguments,
-                        "ok": ok,
-                        "duplicate": True,
-                    }
+                    },
+                    step_number, step_stats, duplicate=True,
                 )
-                trace.log(
-                    "tool_call",
-                    step=step,
-                    name=c.function.name,
-                    arguments=c.function.arguments,
-                    ok=ok,
-                    duplicate=True,
-                    result_preview=text[:300],
-                    **step_stats,
-                )
-                messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                stop_tools = blocked_calls >= MAX_BLOCKED_CALLS
                 continue
 
             try:
@@ -412,26 +446,26 @@ def run_agent(
                 query = "" if parsed_args is None else str(parsed_args.get("query", ""))
                 signature = _search_signature(query)
                 if search_calls >= MAX_SEARCH_CALLS:
-                    result = {
-                        "error": "search limit reached; use existing evidence or answer with insufficient evidence",
-                        "query": query,
-                    }
-                    ok = False
-                    text = _result_for_context(c.function.name, result)
-                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "search_limit"})
-                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="search_limit", result_preview=text[:300], **step_stats)
-                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    record_block(
+                        c, "search_limit",
+                        {
+                            "error": "search limit reached; use existing evidence or answer with insufficient evidence",
+                            "query": query,
+                        },
+                        step_number, step_stats,
+                    )
+                    stop_tools = blocked_calls >= MAX_BLOCKED_CALLS
                     continue
                 if any(_similar_search(prev, signature) for prev in seen_searches):
-                    result = {
-                        "error": "similar search already performed; reuse existing evidence instead of repeating search",
-                        "query": query,
-                    }
-                    ok = False
-                    text = _result_for_context(c.function.name, result)
-                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "similar_search"})
-                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="similar_search", result_preview=text[:300], **step_stats)
-                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    record_block(
+                        c, "similar_search",
+                        {
+                            "error": "similar search already performed; reuse existing evidence instead of repeating search",
+                            "query": query,
+                        },
+                        step_number, step_stats,
+                    )
+                    stop_tools = blocked_calls >= MAX_BLOCKED_CALLS
                     continue
                 search_calls += 1
                 seen_searches.append(signature)
@@ -443,28 +477,28 @@ def run_agent(
                 end_line = int(end_line) if isinstance(end_line, int) else None
                 read_key = (path, start_line, end_line)
                 if read_key in seen_reads:
-                    result = {
-                        "error": "duplicate read blocked: same file span already retrieved",
-                        "path": path,
-                        "start_line": start_line,
-                        "end_line": end_line,
-                    }
-                    ok = False
-                    text = _result_for_context(c.function.name, result)
-                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "duplicate_read"})
-                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="duplicate_read", result_preview=text[:300], **step_stats)
-                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    record_block(
+                        c, "duplicate_read",
+                        {
+                            "error": "duplicate read blocked: same file span already retrieved",
+                            "path": path,
+                            "start_line": start_line,
+                            "end_line": end_line,
+                        },
+                        step_number, step_stats,
+                    )
+                    stop_tools = blocked_calls >= MAX_BLOCKED_CALLS
                     continue
                 if read_calls >= MAX_READ_CALLS:
-                    result = {
-                        "error": "read limit reached; answer from retrieved evidence or report insufficient evidence",
-                        "path": path,
-                    }
-                    ok = False
-                    text = _result_for_context(c.function.name, result)
-                    calls.append({"step": step, "name": c.function.name, "arguments": c.function.arguments, "ok": ok, "blocked": "read_limit"})
-                    trace.log("tool_call", step=step, name=c.function.name, arguments=c.function.arguments, ok=ok, blocked="read_limit", result_preview=text[:300], **step_stats)
-                    messages.append({"role": "tool", "tool_call_id": c.id, "content": text})
+                    record_block(
+                        c, "read_limit",
+                        {
+                            "error": "read limit reached; answer from retrieved evidence or report insufficient evidence",
+                            "path": path,
+                        },
+                        step_number, step_stats,
+                    )
+                    stop_tools = blocked_calls >= MAX_BLOCKED_CALLS
                     continue
                 read_calls += 1
                 seen_reads.add(read_key)
@@ -474,17 +508,36 @@ def run_agent(
             full_text = json.dumps(result, ensure_ascii=False, default=str)[:MAX_TOOL_CHARS]
             retrieved.update(extract_citations(full_text))
             context_text = _result_for_context(c.function.name, result)
-            calls.append({"step": step, "name": c.function.name,
+            calls.append({"step": step_number, "name": c.function.name,
                           "arguments": c.function.arguments, "ok": ok})
-            trace.log("tool_call", step=step, name=c.function.name,
+            trace.log("tool_call", step=step_number, name=c.function.name,
                       arguments=c.function.arguments, ok=ok, result_preview=context_text[:300],
                       **step_stats)
             messages.append({"role": "tool", "tool_call_id": c.id, "content": context_text})
+            executed = True
+
+        if executed:
+            steps = step_number
+        if blocked_calls >= MAX_BLOCKED_CALLS:
+            hit_block_limit = True
+            break
+
+    if hit_block_limit:
+        messages = _trim_messages(messages)
+        messages.append({"role": "user", "content": FORCED_FINAL_PROMPT})
+        step_number = steps + 1
+        resp, error_message, latency_ms = _create_completion(
+            client, model, messages, tools=None, trace=trace, step=step_number
+        )
+        if error_message is not None:
+            return finish_with_error(error_message, latency_ms, step_number)
+        step_stats = _step_stats(getattr(resp, "usage", None), latency_ms)
+        return finish_with_answer(resp.choices[0].message.content or "", step_number, step_stats)
 
     answer = "Insufficient evidence: the step limit was reached before a grounded answer was found."
     trace.log("max_steps", answer=answer, **step_stats)
     return AgentResult(
-        answer=answer, stopped_reason="max_steps", steps=max_steps, tool_calls=calls,
+        answer=answer, stopped_reason="max_steps", steps=steps, tool_calls=calls,
         retrieved=retrieved, trace_path=str(trace.path) if trace.path else None,
     )
 
@@ -499,10 +552,50 @@ def _tool_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _is_context_limit_error(exc: Exception) -> bool:
-    """True for provider 413 / context-too-large errors."""
+def _is_transient_parse_error(exc: Exception) -> bool:
+    """True for provider 400 'Parsing failed' / failed_generation responses."""
     text = str(exc).lower()
     name = type(exc).__name__.lower()
+    if "400" not in text and "badrequest" not in name:
+        return False
+    return "parsing failed" in text or "failed_generation" in text
+
+
+def _create_completion(client, model: str, messages: list[dict], *,
+                       tools: list[dict] | None, trace: Trace | None = None,
+                       step: int | None = None) -> tuple[Any, str | None, float]:
+    """Call the model, retrying once on transient 400 parsing failures.
+
+    A retry belongs to the same step as the original call and does not consume
+    another step from ``max_steps``.
+    """
+    kwargs: dict[str, Any] = {
+        "model": model, "messages": messages, "temperature": 0,
+    }
+    if tools is not None:
+        kwargs["tools"] = tools
+    started = time.perf_counter()
+    try:
+        return client.chat.completions.create(**kwargs), None, _elapsed_ms(started)
+    except Exception as exc:  # noqa: BLE001 - retry transient provider errors only
+        message = _tool_error(exc)
+        latency_ms = _elapsed_ms(started)
+        if not _is_transient_parse_error(exc):
+            return None, message, latency_ms
+        if trace is not None:
+            trace.log("retry", step=step, error=message,
+                      **_step_stats(latency_ms=latency_ms))
+        started = time.perf_counter()
+        try:
+            return client.chat.completions.create(**kwargs), None, _elapsed_ms(started)
+        except Exception as exc2:  # noqa: BLE001 - surface the second failure
+            return None, _tool_error(exc2), _elapsed_ms(started)
+
+
+def _is_context_limit_error(exc: Exception | str) -> bool:
+    """True for provider 413 / context-too-large errors."""
+    text = str(exc).lower()
+    name = type(exc).__name__.lower() if isinstance(exc, Exception) else ""
     if "413" in text or "context_length" in text or "too large" in text:
         return True
     return "request too large" in text or "tokens per minute" in text or "tpM" in str(exc) or "context" in name and "too" in text
@@ -521,7 +614,7 @@ def _compact_search_result(result: Any) -> Any:
         return result
     compact_hits: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for hit in hits[:4]:
+    for hit in hits[:MAX_SEARCH_HITS]:
         if not isinstance(hit, dict):
             continue
         citation = hit.get("citation")
@@ -534,7 +627,7 @@ def _compact_search_result(result: Any) -> Any:
                 "citation": hit.get("citation"),
                 "path": hit.get("path"),
                 "heading": hit.get("heading"),
-                "preview": str(hit.get("preview", ""))[:240],
+                "preview": str(hit.get("preview", ""))[:MAX_SEARCH_PREVIEW_CHARS],
             }
         )
     return {"query": result.get("query"), "hits": compact_hits}

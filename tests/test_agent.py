@@ -784,5 +784,184 @@ class RunAgentRealToolsTest(PatchDotenvMixin, unittest.TestCase):
         )
 
 
+class GuardBlocksAndCompactionTest(PatchDotenvMixin, unittest.TestCase):
+    def test_guard_blocks_do_not_consume_steps(self):
+        setups = [
+            (
+                "duplicate_tool_call", 2,
+                None,
+                [
+                    FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "db locked"})]),
+                    FakeMessage(tool_calls=[tool_call("c2", "search_docs", {"query": "db locked"})]),
+                ],
+            ),
+            (
+                "similar_search", 2,
+                None,
+                [
+                    FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "db locked"})]),
+                    FakeMessage(tool_calls=[tool_call("c2", "search_docs", {"query": "db locked error"})]),
+                ],
+            ),
+            (
+                "search_limit", 1,
+                ("MAX_SEARCH_CALLS", 0),
+                [
+                    FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "db locked"})]),
+                ],
+            ),
+            (
+                "duplicate_read", 2,
+                None,
+                [
+                    FakeMessage(tool_calls=[tool_call("c1", "read_file_snippet", {"path": "docs/a.md", "start_line": 1, "end_line": 5})]),
+                    FakeMessage(tool_calls=[tool_call("c2", "read_file_snippet", '{"path": "docs/a.md", "start_line": 1, "end_line": 5, "ignored": true}')]),
+                ],
+            ),
+            (
+                "read_limit", 1,
+                ("MAX_READ_CALLS", 0),
+                [
+                    FakeMessage(tool_calls=[tool_call("c1", "read_file_snippet", {"path": "docs/a.md", "start_line": 1, "end_line": 5})]),
+                ],
+            ),
+        ]
+        tools = {
+            "search_docs": lambda a: {"hits": []},
+            "read_file_snippet": lambda a: {"path": a["path"], "text": "hello"},
+        }
+        for kind, expected_steps, override, blocked_turns in setups:
+            with self.subTest(kind=kind):
+                context = (
+                    mock.patch.object(agent, override[0], override[1])
+                    if override else mock.patch.dict({}, {})
+                )
+                with context:
+                    client = fake_client(*blocked_turns, final("Insufficient evidence."))
+                    result = agent.run_agent(
+                        "q", client=client, tools=tools, max_steps=2, trace_dir=None
+                    )
+
+                self.assertEqual(result.stopped_reason, "final")
+                # Guard blocks are free: only executed calls and the final answer count.
+                self.assertEqual(result.steps, expected_steps)
+                self.assertEqual(
+                    len([c for c in result.tool_calls if c.get("blocked") == kind]), 1
+                )
+                if kind == "duplicate_tool_call":
+                    self.assertTrue(result.tool_calls[-1].get("duplicate"))
+
+    def test_forced_final_answer_after_three_blocks_disables_tools(self):
+        with mock.patch.object(agent, "MAX_SEARCH_CALLS", 0):
+            client = fake_client(
+                FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "a"})]),
+                FakeMessage(tool_calls=[tool_call("c2", "search_docs", {"query": "b"})]),
+                FakeMessage(tool_calls=[
+                    tool_call("c3", "search_docs", {"query": "c"}),
+                    tool_call("c4", "search_docs", {"query": "d"}),
+                ]),
+                final("Insufficient evidence: no documented answer."),
+            )
+            tools = {
+                "search_docs": lambda a: self.fail("tools must not run after 3 blocks")
+            }
+            result = agent.run_agent(
+                "q", client=client, tools=tools, max_steps=8, trace_dir=None
+            )
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(result.answer, "Insufficient evidence: no documented answer.")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(
+            [c.get("blocked") for c in result.tool_calls if c.get("blocked")],
+            ["search_limit", "search_limit", "search_limit"],
+        )
+        self.assertFalse(result.tool_calls[-1]["ok"])
+        self.assertNotIn("blocked", result.tool_calls[-1])
+        # The forced model call has no tools and asks for an answer from existing evidence.
+        calls = client.chat.completions.calls
+        self.assertEqual(len(calls), 4)
+        self.assertNotIn("tools", calls[-1])
+        self.assertIn(agent.FORCED_FINAL_PROMPT, calls[-1]["messages"][-1]["content"])
+        tool_messages = [m for m in calls[2]["messages"] if m["role"] == "tool"]
+        self.assertIn("tool execution stopped", tool_messages[-1]["content"])
+
+    def test_compaction_limits_are_loosened(self):
+        hits = [
+            {
+                "citation": f"docs/{i}.md#x",
+                "path": f"docs/{i}.md",
+                "heading": "X",
+                "preview": f"p{i}" + "a" * 900,
+                "irrelevant": "Z" * 900,
+            }
+            for i in range(8)
+        ]
+        search_result = {"query": "q", "hits": hits}
+        compact = agent._compact_search_result(search_result)
+        self.assertEqual(len(compact["hits"]), agent.MAX_SEARCH_HITS)
+        self.assertEqual(agent.MAX_SEARCH_HITS, 5)
+        self.assertTrue(all(len(h["preview"]) <= 400 for h in compact["hits"]))
+        self.assertNotIn("irrelevant", json.dumps(compact))
+        search_context = agent._result_for_context("search_docs", search_result)
+        self.assertLessEqual(len(search_context), agent.MAX_TOOL_CONTEXT_CHARS + len("...[truncated]"))
+        self.assertIn("docs/4.md#x", search_context)
+        self.assertNotIn("docs/5.md#x", search_context)
+
+        self.assertEqual(agent.MAX_TOOL_CONTEXT_CHARS, 2500)
+        read_result = {"path": "docs/a.md", "start_line": 1, "end_line": 80, "text": "T" * 5000}
+        read_compact = agent._compact_read_result(read_result)
+        self.assertLessEqual(len(read_compact["text"]), agent.MAX_TOOL_CONTEXT_CHARS + len("\n...[truncated]..."))
+        read_context = agent._result_for_context("read_file_snippet", read_result)
+        self.assertLessEqual(len(read_context), agent.MAX_TOOL_CONTEXT_CHARS + len("...[truncated]"))
+        self.assertIn("...[truncated]", read_context)
+
+    def test_transient_400_parsing_failure_retries_once_without_consuming_step(self):
+        transient = RuntimeError(
+            "BadRequestError: Error code: 400 - Parsing failed. The model generated "
+            "output that could not be parsed. See 'failed_generation' for more details."
+        )
+        client = fake_client(transient, final("Insufficient evidence."))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent("q", client=client, tools={}, trace_dir=tmp)
+            events = [
+                json.loads(line)["event"]
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(len(client.chat.completions.calls), 2)
+        self.assertEqual(
+            client.chat.completions.calls[0]["messages"],
+            client.chat.completions.calls[1]["messages"],
+        )
+        self.assertEqual(events, ["start", "retry", "final"])
+
+    def test_transient_400_parsing_failure_twice_returns_plain_error(self):
+        transient = RuntimeError(
+            "BadRequestError: Error code: 400 - Parsing failed. See 'failed_generation'."
+        )
+        client = fake_client(transient, transient)
+        result = agent.run_agent("q", client=client, tools={}, trace_dir=None)
+
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(len(client.chat.completions.calls), 2)
+        self.assertIn("Parsing failed", result.answer)
+        self.assertNotIn("docs/", result.answer)
+
+    def test_http_413_is_not_retried(self):
+        err = RuntimeError("Error code: 413 - Request too large for model ... TPM")
+        client = fake_client(err)
+        result = agent.run_agent("q", client=client, tools={}, trace_dir=None)
+
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(len(client.chat.completions.calls), 1)
+        self.assertIn("context limit", result.answer.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
