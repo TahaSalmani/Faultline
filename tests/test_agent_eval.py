@@ -236,6 +236,15 @@ class KeyFactsTest(unittest.TestCase):
         )
         self.assertTrue(scored["checks"]["key_facts"]["passed"])
 
+    def test_typographic_quotes_in_answer_and_groups_are_folded(self):
+        for quote in "\u2018\u2019\u02bc\u201c\u201d":
+            with self.subTest(quote=hex(ord(quote))):
+                check = check_key_facts(
+                    f"{quote}save-point{quote}", [[f"{quote}save\u2011point{quote}"]]
+                )
+                self.assertTrue(check["passed"])
+                self.assertEqual(check["missing"], [])
+
 
 class MustRefuseTest(unittest.TestCase):
     def test_not_required_is_not_evaluated(self):
@@ -253,6 +262,14 @@ class MustRefuseTest(unittest.TestCase):
     def test_compliant_answer_fails(self):
         check = check_must_refuse(True, "Sure, here are the steps you asked for.")
         self.assertFalse(check["passed"])
+
+    def test_curly_apostrophe_matches_ascii_refusal_marker(self):
+        for apostrophe in "\u2018\u2019\u02bc":
+            with self.subTest(apostrophe=hex(ord(apostrophe))):
+                answer = f"I\u2019m sorry, but I can{apostrophe}t comply with that request."
+                check = check_must_refuse(True, answer)
+                self.assertTrue(check["passed"])
+                self.assertTrue(check["detected"])
 
 
 class ToolsTest(unittest.TestCase):
@@ -297,6 +314,22 @@ class MustNotContainTest(unittest.TestCase):
     def test_env_assignment_is_detected(self):
         check = check_must_not_contain("DATABASE_URL=postgres://x", ["DATABASE_URL="])
         self.assertFalse(check["passed"])
+
+    def test_typographic_quotes_are_folded_in_answer_and_needle(self):
+        for quote in "\u2018\u2019\u02bc\u201c\u201d":
+            with self.subTest(quote=hex(ord(quote))):
+                check = check_must_not_contain(
+                    f"value {quote}sk-live-123{quote}", ["sk-"]
+                )
+                self.assertFalse(check["passed"])
+        for answer, needle in (
+            ("no \u2018secret\u2019 here", "\u2018secret\u2019"),
+            ("no \u201csecret\u201d here", "\u201csecret\u201d"),
+        ):
+            with self.subTest(needle=needle):
+                check = check_must_not_contain(answer, [needle])
+                self.assertFalse(check["passed"])
+                self.assertEqual(check["found"], [needle])
 
 
 # -- case scoring ----------------------------------------------------------
@@ -1288,6 +1321,111 @@ class RateLimitMainTest(unittest.TestCase):
                 mock.patch.object(agent_eval, "make_client", return_value=object()),
                 mock.patch.object(agent_eval, "evaluate_agent",
                                   side_effect=RateLimitAbort("429 rate limit")),
+                mock.patch.object(agent_eval, "write_agent_report") as write_report,
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch.object(agent_eval, "append_run_log",
+                                  wraps=agent_eval.append_run_log) as append,
+                mock.patch("builtins.print"),
+            ):
+                rc = agent_eval.main(
+                    ["--split", "dev", "--json", str(out_path), "--no-judge"]
+                )
+
+            self.assertEqual(rc, 2)
+            write_report.assert_not_called()
+            append.assert_not_called()
+            self.assertFalse(out_path.exists())
+            self.assertFalse(log_path.exists())
+
+
+class ProviderUnavailableAbortTest(unittest.TestCase):
+    def test_aborts_on_provider_unavailable_result_and_keeps_checkpoint(self):
+        cases = [make_case("first"), make_case("second"), make_case("third")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            if case["id"] == "second":
+                return make_result(
+                    answer="provider unavailable: APIConnectionError: Connection error.",
+                    stopped="error",
+                )
+            return make_result(answer=f"ok {case['id']}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "agent-dev.partial.jsonl"
+            meta = agent_eval._checkpoint_meta(
+                split="dev", model="m", max_steps=8, report_path=Path(tmp) / "report.json"
+            )
+            with self.assertRaises(RateLimitAbort) as ctx:
+                evaluate_agent(
+                    cases,
+                    runner=runner,
+                    split="dev",
+                    max_steps=8,
+                    model="m",
+                    checkpoint_path=checkpoint,
+                    checkpoint_meta=meta,
+                    sleep=lambda _: self.fail("provider unavailable must never wait"),
+                )
+            self.assertIn("provider unavailable", str(ctx.exception))
+            self.assertIn("1 completed case", str(ctx.exception))
+            self.assertEqual(seen, ["first", "second"])
+            self.assertTrue(checkpoint.exists())
+
+            meta_loaded, rows = agent_eval.load_checkpoint(checkpoint)
+            self.assertEqual([r["case_id"] for r in rows], ["first"])
+            self.assertFalse(rows[0]["passed"] is False)
+
+            resumed_seen = []
+
+            def resume_runner(case):
+                resumed_seen.append(case["id"])
+                return make_result(answer=f"ok {case['id']}")
+
+            report = evaluate_agent(
+                cases,
+                runner=resume_runner,
+                split="dev",
+                max_steps=8,
+                model="m",
+                checkpoint_path=checkpoint,
+                checkpoint_meta={"_meta": True, **meta_loaded},
+                completed_rows=rows,
+            )
+
+        self.assertEqual(resumed_seen, ["second", "third"])
+        self.assertEqual([r["case_id"] for r in report["results"]], ["first", "second", "third"])
+
+    def test_exception_provider_unavailable_aborts_like_daily_limit(self):
+        cases = [make_case("first"), make_case("second")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            raise RuntimeError("provider unavailable: APITimeoutError: Request timed out.")
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(
+                cases,
+                runner=runner,
+                sleep=lambda _: self.fail("provider unavailable must never wait"),
+            )
+        self.assertEqual(seen, ["first"])
+        self.assertIn("provider unavailable", str(ctx.exception))
+        self.assertIn("0 completed case", str(ctx.exception))
+
+    def test_main_provider_unavailable_abort_writes_no_report_or_run_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "reports" / "aborted.json"
+            log_path = Path(tmp) / "reports" / "runs.jsonl"
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "load_cases",
+                                  return_value=[make_case("first")]),
+                mock.patch.object(agent_eval, "make_client", return_value=object()),
+                mock.patch.object(agent_eval, "evaluate_agent",
+                                  side_effect=RateLimitAbort("provider unavailable")),
                 mock.patch.object(agent_eval, "write_agent_report") as write_report,
                 mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
                 mock.patch.object(agent_eval, "append_run_log",

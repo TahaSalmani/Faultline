@@ -92,6 +92,7 @@ MAX_BLOCKED_CALLS = 3
 MAX_CONTEXT_MESSAGES = 14
 MAX_RATE_LIMIT_RETRIES = 3
 MAX_RATE_LIMIT_WAIT_SECONDS = 30.0
+NETWORK_RETRY_WAITS = (2.0, 5.0, 10.0)
 FORCED_FINAL_PROMPT = (
     "Tool use is disabled. Answer from the evidence you already have, "
     "or state that the evidence is insufficient."
@@ -608,7 +609,7 @@ def _create_completion(client, model: str, messages: list[dict], *,
                        step: int | None = None, retry_transient: bool = True,
                        sleep: Callable[[float], None] | None = None
                        ) -> tuple[Any, str | None, dict[str, Any], bool]:
-    """Call the model, retrying transient 400s and per-minute 429s.
+    """Call the model, retrying transient 400s, per-minute 429s and network errors.
 
     Retries belong to the same step as the original call and do not consume
     another step from ``max_steps``. ``sleep`` is injectable so tests never wait.
@@ -623,6 +624,7 @@ def _create_completion(client, model: str, messages: list[dict], *,
         kwargs["tools"] = tools
     waiter = sleep or time.sleep
     rate_limit_retries = 0
+    network_retries = 0
     parse_retried = False
     while True:
         started = time.perf_counter()
@@ -646,12 +648,43 @@ def _create_completion(client, model: str, messages: list[dict], *,
                     waiter(_rate_limit_wait_seconds(exc))
                     continue
                 return None, _rate_limit_error_text(exc), stats, parse_retried
+            if _is_transient_network_error(exc):
+                if network_retries < len(NETWORK_RETRY_WAITS):
+                    wait = NETWORK_RETRY_WAITS[network_retries]
+                    network_retries += 1
+                    if trace is not None:
+                        trace.log("retry", step=step, error=message, **stats)
+                    waiter(wait)
+                    continue
+                return None, _provider_unavailable_error_text(exc), stats, parse_retried
             if retry_transient and not parse_retried and _is_transient_parse_error(exc):
                 parse_retried = True
                 if trace is not None:
                     trace.log("retry", step=step, error=message, **stats)
                 continue
             return None, message, stats, parse_retried
+
+
+def _network_error_name(exc: Exception) -> str:
+    text = str(exc)
+    for name in ("APIConnectionError", "APITimeoutError"):
+        if type(exc).__name__ == name or text.startswith(f"{name}:"):
+            return name
+    return type(exc).__name__
+
+
+def _is_transient_network_error(exc: Exception) -> bool:
+    """True for OpenAI SDK connection / timeout failures."""
+    return _network_error_name(exc) in ("APIConnectionError", "APITimeoutError")
+
+
+def _provider_unavailable_error_text(exc: Exception) -> str:
+    """Error text that lets eval runners abort instead of scoring a dead provider."""
+    message = _tool_error(exc)
+    name = _network_error_name(exc)
+    if name.lower() in message.lower():
+        return f"provider unavailable: {message}"
+    return f"provider unavailable: {name}: {message}"
 
 
 def _is_rate_limit_error(exc: Exception | str) -> bool:

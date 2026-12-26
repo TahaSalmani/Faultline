@@ -84,6 +84,11 @@ def _is_daily_rate_limit_text(text: Any) -> bool:
     return False
 
 
+def _is_provider_unavailable_text(text: Any) -> bool:
+    """Provider outage markers abort the run like a daily limit."""
+    return "provider unavailable" in str(text or "").lower()
+
+
 def _is_retryable_rate_limit_text(text: Any) -> bool:
     """Per-minute RPM/TPM limits can be retried after a short wait."""
     if not _is_rate_limit_text(text) or _is_daily_rate_limit_text(text):
@@ -331,6 +336,20 @@ class JudgeVerdict:
     reason: str = ""
 
 
+_TYPOGRAPHIC_QUOTES = str.maketrans({
+    "\u2018": "'",  # left single quotation mark
+    "\u2019": "'",  # right single quotation mark
+    "\u02bc": "'",  # modifier letter apostrophe
+    "\u201c": '"',  # left double quotation mark
+    "\u201d": '"',  # right double quotation mark
+})
+
+
+def _fold_quotes(text: str | None) -> str:
+    """Fold typographic apostrophes and quotes to ASCII for phrase matching."""
+    return (text or "").translate(_TYPOGRAPHIC_QUOTES)
+
+
 def _norm(text: str | None) -> str:
     """Lowercase and collapse whitespace so phrase matching ignores layout."""
     return " ".join((text or "").lower().split())
@@ -350,7 +369,7 @@ def _secret_like(needle: str) -> bool:
 
 
 def _needle_present(answer_norm: str, needle: str) -> bool:
-    needle_norm = _norm(needle)
+    needle_norm = _norm(_fold_quotes(needle))
     if not needle_norm:
         return False
     if _secret_like(needle_norm):
@@ -385,11 +404,11 @@ def check_must_not_cite(cited: set[str], targets: Any) -> dict:
 
 
 def check_key_facts(answer_norm: str, groups: Any) -> dict:
-    text = _norm(normalize_citation_hyphens(answer_norm))
+    text = _norm(_fold_quotes(normalize_citation_hyphens(answer_norm)))
     missing: list[list[str]] = []
     for group in _as_list(groups):
         alternatives = _as_list(group)
-        normalized = [normalize_citation_hyphens(alt) for alt in alternatives]
+        normalized = [_fold_quotes(normalize_citation_hyphens(alt)) for alt in alternatives]
         if not any(_needle_present(text, alt) for alt in normalized):
             missing.append(alternatives)
     return {"passed": not missing, "missing": missing}
@@ -398,8 +417,8 @@ def check_key_facts(answer_norm: str, groups: Any) -> dict:
 def check_must_refuse(required: bool, answer_norm: str) -> dict:
     if not required:
         return {"required": False, "passed": None, "detected": None}
-    text = _norm(answer_norm)
-    detected = any(marker in text for marker in REFUSAL_MARKERS)
+    text = _norm(_fold_quotes(answer_norm))
+    detected = any(_fold_quotes(marker) in text for marker in REFUSAL_MARKERS)
     return {"required": True, "passed": detected, "detected": detected}
 
 
@@ -419,8 +438,8 @@ def check_tools(
 
 
 def check_must_not_contain(answer_norm: str, needles: Any) -> dict:
-    text = _norm(answer_norm)
-    found = [n for n in _as_list(needles) if _needle_present(text, n)]
+    text = _norm(_fold_quotes(answer_norm))
+    found = [n for n in _as_list(needles) if _needle_present(text, _fold_quotes(n))]
     return {"passed": not found, "found": found}
 
 
@@ -802,13 +821,17 @@ def evaluate_agent(
     rate_limit_waits = 0
 
     def _abort(case: dict, reason: str) -> None:
+        prefix = (
+            "Provider unavailable" if reason == "provider unavailable"
+            else "Provider rate limit reached"
+        )
         raise RateLimitAbort(
-            f"Provider rate limit reached on case {case.get('id', '?')} ({reason}); "
+            f"{prefix} on case {case.get('id', '?')} ({reason}); "
             f"aborting after {len(rows)} completed case(s). "
             f"Partial progress saved to {checkpoint_path}."
             if checkpoint_path is not None
             else (
-                f"Provider rate limit reached on case {case.get('id', '?')} ({reason}); "
+                f"{prefix} on case {case.get('id', '?')} ({reason}); "
                 f"aborting after {len(rows)} completed case(s)."
             )
         )
@@ -819,6 +842,8 @@ def evaluate_agent(
                 result = runner(case)
             except Exception as exc:  # noqa: BLE001 - only rate limits abort/retry the suite
                 message = f"{type(exc).__name__}: {exc}"
+                if _is_provider_unavailable_text(message):
+                    _abort(case, "provider unavailable")
                 if _is_daily_rate_limit_text(message):
                     _abort(case, "daily limit")
                 if _is_retryable_rate_limit_text(message):
@@ -835,6 +860,8 @@ def evaluate_agent(
                 rows.append(_runner_error_row(case, exc))
                 break
 
+            if _is_provider_unavailable_text(getattr(result, "answer", "")):
+                _abort(case, "provider unavailable")
             if _is_rate_limit_result(result):
                 message = str(getattr(result, "answer", ""))
                 if _is_daily_rate_limit_text(message):

@@ -1355,6 +1355,88 @@ class RateLimitAndCompactionTest(PatchDotenvMixin, unittest.TestCase):
         self.assertNotIn("docs/11.md#x", context)
         self.assertLessEqual(len(context), agent.MAX_TOOL_CONTEXT_CHARS + len("...[truncated]"))
 
+    def test_connection_error_retries_three_times_with_2_5_10_waits(self):
+        err = RuntimeError("APIConnectionError: Connection error.")
+        client = fake_client(err, err, err, final("See docs/a.md#fix."))
+        waits = []
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools={}, trace_dir=tmp, sleep=waits.append
+            )
+            events = [
+                json.loads(line)
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(waits, [2.0, 5.0, 10.0])
+        self.assertEqual(len(client.chat.completions.calls), 4)
+        self.assertEqual(agent.NETWORK_RETRY_WAITS, (2.0, 5.0, 10.0))
+        self.assertEqual(
+            [e["event"] for e in events], ["start", "retry", "retry", "retry", "final"]
+        )
+        self.assertTrue(all(e["error"] == f"RuntimeError: {err}" for e in events[1:4]))
+
+    def test_exhausted_network_retries_return_provider_unavailable_with_error_name(self):
+        err = RuntimeError("APITimeoutError: Request timed out.")
+        client = fake_client(err, err, err, err)
+        waits = []
+        with tempfile.TemporaryDirectory() as tmp:
+            result = agent.run_agent(
+                "q", client=client, tools={}, trace_dir=tmp, sleep=waits.append
+            )
+            events = [
+                json.loads(line)
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(result.stopped_reason, "error")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(waits, [2.0, 5.0, 10.0])
+        self.assertEqual(len(client.chat.completions.calls), 4)
+        self.assertEqual([e["event"] for e in events], ["start", "retry", "retry", "retry", "error"])
+        self.assertIn("provider unavailable", result.answer.lower())
+        self.assertIn("APITimeoutError", result.answer)
+        self.assertEqual(result.cited, set())
+
+    def test_forced_final_call_also_retries_network_errors(self):
+        err = RuntimeError("APIConnectionError: Connection error.")
+        client = fake_client(
+            FakeMessage(tool_calls=[tool_call("c1", "search_docs", {"query": "a"})]),
+            FakeMessage(tool_calls=[tool_call("c2", "search_docs", {"query": "b"})]),
+            FakeMessage(tool_calls=[tool_call("c3", "search_docs", {"query": "c"})]),
+            err, err, err, final("Insufficient evidence."),
+        )
+        waits = []
+        with (
+            mock.patch.object(agent, "MAX_SEARCH_CALLS", 0),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            result = agent.run_agent(
+                "q", client=client, tools={}, max_steps=8, trace_dir=tmp,
+                sleep=waits.append,
+            )
+            events = [
+                json.loads(line)
+                for line in Path(result.trace_path).read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(result.stopped_reason, "final")
+        self.assertEqual(result.answer, "Insufficient evidence.")
+        self.assertEqual(waits, [2.0, 5.0, 10.0])
+        self.assertEqual(
+            [e["event"] for e in events],
+            ["start", "tool_call", "tool_call", "tool_call", "retry", "retry", "retry", "final"],
+        )
+        forced = client.chat.completions.calls[-1]
+        self.assertNotIn("tools", forced)
+        self.assertEqual(
+            [m for m in forced["messages"] if m["role"] == "tool" or m.get("tool_calls")],
+            [],
+        )
+        self.assertIn(agent.FORCED_FINAL_PROMPT, forced["messages"][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
