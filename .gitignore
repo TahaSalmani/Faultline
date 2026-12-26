@@ -8,3 +8,6 @@ __pycache__/
 .env
 traces/
 reports/invalid/
+build/
+*.egg-info/
+reports/*.partial.jsonl

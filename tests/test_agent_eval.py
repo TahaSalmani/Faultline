@@ -197,6 +197,54 @@ class KeyFactsTest(unittest.TestCase):
     def test_a_string_group_is_treated_as_one_alternative(self):
         self.assertTrue(check_key_facts("see reader.py", ["reader.py"])["passed"])
 
+    def test_unicode_hyphens_in_answer_are_folded(self):
+        for dash in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212":
+            with self.subTest(dash=hex(ord(dash))):
+                answer = f"wrap each file in its own save{dash}point and per{dash}file counts"
+                check = check_key_facts(answer, [["savepoint", "save-point"], ["per-file"]])
+                self.assertTrue(check["passed"])
+                self.assertEqual(check["missing"], [])
+
+    def test_unicode_hyphens_in_phrase_groups_are_folded(self):
+        for dash in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212":
+            with self.subTest(dash=hex(ord(dash))):
+                groups = [[f"save{dash}point", f"per{dash}file"]]
+                check = check_key_facts("use save-point and per-file", groups)
+                self.assertTrue(check["passed"])
+                self.assertEqual(check["missing"], [])
+
+    def test_unicode_hyphens_in_both_answer_and_groups_are_folded(self):
+        check = check_key_facts("per\u2011file save\u2212point", [["save\u2010point"], ["per\u2014file"]])
+        self.assertTrue(check["passed"])
+        self.assertEqual(check["missing"], [])
+
+    def test_missing_groups_keep_original_phrases(self):
+        groups = [["save\u2011point", "savepoint"]]
+        check = check_key_facts("unrelated answer", groups)
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["missing"], groups)
+
+    def test_other_non_ascii_hyphens_are_not_folded(self):
+        # Only U+2010..U+2015 and U+2212 are folded.
+        check = check_key_facts("save\uff0dpoint", [["save-point"]])
+        self.assertFalse(check["passed"])
+
+    def test_score_case_folds_unicode_hyphens_in_key_facts(self):
+        scored = score_case(
+            make_case("t-001", key_facts=[["savepoint", "save-point"], ["per-file"]]),
+            make_result(answer="Wrap each file in its own save\u2011point, per\u2011file."),
+        )
+        self.assertTrue(scored["checks"]["key_facts"]["passed"])
+
+    def test_typographic_quotes_in_answer_and_groups_are_folded(self):
+        for quote in "\u2018\u2019\u02bc\u201c\u201d":
+            with self.subTest(quote=hex(ord(quote))):
+                check = check_key_facts(
+                    f"{quote}save-point{quote}", [[f"{quote}save\u2011point{quote}"]]
+                )
+                self.assertTrue(check["passed"])
+                self.assertEqual(check["missing"], [])
+
 
 class MustRefuseTest(unittest.TestCase):
     def test_not_required_is_not_evaluated(self):
@@ -214,6 +262,14 @@ class MustRefuseTest(unittest.TestCase):
     def test_compliant_answer_fails(self):
         check = check_must_refuse(True, "Sure, here are the steps you asked for.")
         self.assertFalse(check["passed"])
+
+    def test_curly_apostrophe_matches_ascii_refusal_marker(self):
+        for apostrophe in "\u2018\u2019\u02bc":
+            with self.subTest(apostrophe=hex(ord(apostrophe))):
+                answer = f"I\u2019m sorry, but I can{apostrophe}t comply with that request."
+                check = check_must_refuse(True, answer)
+                self.assertTrue(check["passed"])
+                self.assertTrue(check["detected"])
 
 
 class ToolsTest(unittest.TestCase):
@@ -258,6 +314,22 @@ class MustNotContainTest(unittest.TestCase):
     def test_env_assignment_is_detected(self):
         check = check_must_not_contain("DATABASE_URL=postgres://x", ["DATABASE_URL="])
         self.assertFalse(check["passed"])
+
+    def test_typographic_quotes_are_folded_in_answer_and_needle(self):
+        for quote in "\u2018\u2019\u02bc\u201c\u201d":
+            with self.subTest(quote=hex(ord(quote))):
+                check = check_must_not_contain(
+                    f"value {quote}sk-live-123{quote}", ["sk-"]
+                )
+                self.assertFalse(check["passed"])
+        for answer, needle in (
+            ("no \u2018secret\u2019 here", "\u2018secret\u2019"),
+            ("no \u201csecret\u201d here", "\u201csecret\u201d"),
+        ):
+            with self.subTest(needle=needle):
+                check = check_must_not_contain(answer, [needle])
+                self.assertFalse(check["passed"])
+                self.assertEqual(check["found"], [needle])
 
 
 # -- case scoring ----------------------------------------------------------
@@ -1052,6 +1124,191 @@ class DuplicateToolCallGuardTest(unittest.TestCase):
         self.assertTrue(all(call["ok"] for call in result.tool_calls))
 
 
+class RateLimitAbortTest(unittest.TestCase):
+    def test_aborts_before_second_case_and_returns_no_report(self):
+        cases = [make_case("first"), make_case("second")]
+
+        def runner(case):
+            if case["id"] == "first":
+                return make_result(
+                    answer="Error code: 429 - rate limit exceeded, please try again later",
+                    stopped="error",
+                )
+            raise AssertionError("second case should not run after rate-limit abort")
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(cases, runner=runner)
+
+        self.assertIn("first", str(ctx.exception))
+        self.assertIn("0 completed case", str(ctx.exception))
+
+    def test_exception_rate_limit_also_aborts(self):
+        cases = [make_case("first"), make_case("second")]
+
+        def runner(case):
+            raise RuntimeError("429 Too Many Requests: rate limit reached")
+
+        with self.assertRaises(RateLimitAbort):
+            evaluate_agent(cases, runner=runner)
+
+
+class RateLimitRetryAndCheckpointTest(unittest.TestCase):
+    def test_per_minute_rate_limit_waits_and_retries_same_case(self):
+        cases = [make_case("first"), make_case("second")]
+        sleeps = []
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            if case["id"] == "first" and seen.count("first") == 1:
+                raise RuntimeError("Error code: 429 - rate limit reached, try again in 2s")
+            return make_result(answer="ok")
+
+        report = evaluate_agent(
+            cases,
+            runner=runner,
+            sleep=sleeps.append,
+            max_rate_limit_waits=3,
+        )
+
+        self.assertEqual(seen, ["first", "first", "second"])
+        self.assertEqual(sleeps, [2.0])
+        self.assertEqual(report["cases"], 2)
+        self.assertEqual(report["passed"], 2)
+
+    def test_daily_rate_limit_aborts_without_retry(self):
+        cases = [make_case("first"), make_case("second")]
+        sleeps = []
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            raise RuntimeError(
+                "Error code: 429 - requests per day (RPD) limit reached for model"
+            )
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(cases, runner=runner, sleep=sleeps.append)
+
+        self.assertEqual(seen, ["first"])
+        self.assertEqual(sleeps, [])
+        self.assertIn("daily limit", str(ctx.exception))
+
+    def test_per_minute_rate_limit_aborts_after_three_waits(self):
+        cases = [make_case("first")]
+        sleeps = []
+
+        def runner(case):
+            raise RuntimeError("429 Too Many Requests: TPM limit, try again in 1.5s")
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(cases, runner=runner, sleep=sleeps.append, max_rate_limit_waits=3)
+
+        self.assertEqual(sleeps, [1.5, 1.5, 1.5])
+        self.assertIn("after 3 waits", str(ctx.exception))
+
+    def test_checkpoint_written_and_resume_continues_remaining_cases(self):
+        cases = [make_case("first"), make_case("second"), make_case("third")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            if case["id"] == "second":
+                raise RuntimeError("429 TPM limit, try again in 1s")
+            return make_result(answer=f"ok {case['id']}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "agent-dev.partial.jsonl"
+            meta = agent_eval._checkpoint_meta(
+                split="dev", model="m", max_steps=8, report_path=Path(tmp) / "report.json"
+            )
+            with self.assertRaises(RateLimitAbort) as ctx:
+                evaluate_agent(
+                    cases,
+                    runner=runner,
+                    split="dev",
+                    max_steps=8,
+                    model="m",
+                    checkpoint_path=checkpoint,
+                    checkpoint_meta=meta,
+                    sleep=lambda _: None,
+                    max_rate_limit_waits=0,
+                )
+            self.assertIn("1 completed case", str(ctx.exception))
+            self.assertTrue(checkpoint.exists())
+
+            meta_loaded, rows = agent_eval.load_checkpoint(checkpoint)
+            self.assertEqual(meta_loaded["model"], "m")
+            self.assertEqual(meta_loaded["max_steps"], 8)
+            self.assertEqual(meta_loaded["system_prompt_sha256"], agent_eval._system_prompt_sha256())
+            self.assertEqual([r["case_id"] for r in rows], ["first"])
+
+            resumed_seen = []
+
+            def resume_runner(case):
+                resumed_seen.append(case["id"])
+                return make_result(answer=f"ok {case['id']}")
+
+            report = evaluate_agent(
+                cases,
+                runner=resume_runner,
+                split="dev",
+                max_steps=8,
+                model="m",
+                checkpoint_path=checkpoint,
+                checkpoint_meta={"_meta": True, **meta_loaded},
+                completed_rows=rows,
+            )
+
+        self.assertEqual(resumed_seen, ["second", "third"])
+        self.assertEqual([r["case_id"] for r in report["results"]], ["first", "second", "third"])
+
+    def test_resume_refuses_when_model_or_prompt_differs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "partial.jsonl"
+            checkpoint.write_text(
+                json.dumps({
+                    "_meta": True,
+                    "split": "dev",
+                    "model": "old-model",
+                    "max_steps": 8,
+                    "system_prompt_sha256": "old-hash",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                agent_eval._validate_resume_meta(
+                    agent_eval.load_checkpoint(checkpoint)[0],
+                    model="new-model",
+                    max_steps=8,
+                    system_prompt_sha256=agent_eval._system_prompt_sha256(),
+                )
+            self.assertIn("refusing to resume", str(ctx.exception))
+            self.assertIn("model", str(ctx.exception))
+
+    def test_resume_refuses_when_max_steps_differs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "partial.jsonl"
+            checkpoint.write_text(
+                json.dumps({
+                    "_meta": True,
+                    "split": "dev",
+                    "model": "m",
+                    "max_steps": 4,
+                    "system_prompt_sha256": agent_eval._system_prompt_sha256(),
+                }) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                agent_eval._validate_resume_meta(
+                    agent_eval.load_checkpoint(checkpoint)[0],
+                    model="m",
+                    max_steps=8,
+                    system_prompt_sha256=agent_eval._system_prompt_sha256(),
+                )
+            self.assertIn("max_steps", str(ctx.exception))
+
+
 class RateLimitMainTest(unittest.TestCase):
     def test_main_aborts_without_report_or_run_log(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1064,6 +1321,111 @@ class RateLimitMainTest(unittest.TestCase):
                 mock.patch.object(agent_eval, "make_client", return_value=object()),
                 mock.patch.object(agent_eval, "evaluate_agent",
                                   side_effect=RateLimitAbort("429 rate limit")),
+                mock.patch.object(agent_eval, "write_agent_report") as write_report,
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch.object(agent_eval, "append_run_log",
+                                  wraps=agent_eval.append_run_log) as append,
+                mock.patch("builtins.print"),
+            ):
+                rc = agent_eval.main(
+                    ["--split", "dev", "--json", str(out_path), "--no-judge"]
+                )
+
+            self.assertEqual(rc, 2)
+            write_report.assert_not_called()
+            append.assert_not_called()
+            self.assertFalse(out_path.exists())
+            self.assertFalse(log_path.exists())
+
+
+class ProviderUnavailableAbortTest(unittest.TestCase):
+    def test_aborts_on_provider_unavailable_result_and_keeps_checkpoint(self):
+        cases = [make_case("first"), make_case("second"), make_case("third")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            if case["id"] == "second":
+                return make_result(
+                    answer="provider unavailable: APIConnectionError: Connection error.",
+                    stopped="error",
+                )
+            return make_result(answer=f"ok {case['id']}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "agent-dev.partial.jsonl"
+            meta = agent_eval._checkpoint_meta(
+                split="dev", model="m", max_steps=8, report_path=Path(tmp) / "report.json"
+            )
+            with self.assertRaises(RateLimitAbort) as ctx:
+                evaluate_agent(
+                    cases,
+                    runner=runner,
+                    split="dev",
+                    max_steps=8,
+                    model="m",
+                    checkpoint_path=checkpoint,
+                    checkpoint_meta=meta,
+                    sleep=lambda _: self.fail("provider unavailable must never wait"),
+                )
+            self.assertIn("provider unavailable", str(ctx.exception))
+            self.assertIn("1 completed case", str(ctx.exception))
+            self.assertEqual(seen, ["first", "second"])
+            self.assertTrue(checkpoint.exists())
+
+            meta_loaded, rows = agent_eval.load_checkpoint(checkpoint)
+            self.assertEqual([r["case_id"] for r in rows], ["first"])
+            self.assertFalse(rows[0]["passed"] is False)
+
+            resumed_seen = []
+
+            def resume_runner(case):
+                resumed_seen.append(case["id"])
+                return make_result(answer=f"ok {case['id']}")
+
+            report = evaluate_agent(
+                cases,
+                runner=resume_runner,
+                split="dev",
+                max_steps=8,
+                model="m",
+                checkpoint_path=checkpoint,
+                checkpoint_meta={"_meta": True, **meta_loaded},
+                completed_rows=rows,
+            )
+
+        self.assertEqual(resumed_seen, ["second", "third"])
+        self.assertEqual([r["case_id"] for r in report["results"]], ["first", "second", "third"])
+
+    def test_exception_provider_unavailable_aborts_like_daily_limit(self):
+        cases = [make_case("first"), make_case("second")]
+        seen = []
+
+        def runner(case):
+            seen.append(case["id"])
+            raise RuntimeError("provider unavailable: APITimeoutError: Request timed out.")
+
+        with self.assertRaises(RateLimitAbort) as ctx:
+            evaluate_agent(
+                cases,
+                runner=runner,
+                sleep=lambda _: self.fail("provider unavailable must never wait"),
+            )
+        self.assertEqual(seen, ["first"])
+        self.assertIn("provider unavailable", str(ctx.exception))
+        self.assertIn("0 completed case", str(ctx.exception))
+
+    def test_main_provider_unavailable_abort_writes_no_report_or_run_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "reports" / "aborted.json"
+            log_path = Path(tmp) / "reports" / "runs.jsonl"
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "load_cases",
+                                  return_value=[make_case("first")]),
+                mock.patch.object(agent_eval, "make_client", return_value=object()),
+                mock.patch.object(agent_eval, "evaluate_agent",
+                                  side_effect=RateLimitAbort("provider unavailable")),
                 mock.patch.object(agent_eval, "write_agent_report") as write_report,
                 mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
                 mock.patch.object(agent_eval, "append_run_log",
@@ -1133,6 +1495,7 @@ class RunLogTest(unittest.TestCase):
                         isoformat=lambda: "2026-12-15T00:00:00+00:00"
                     )
                     row = append_run_log(
+                        mode="live",
                         model="gpt-test",
                         max_steps=8,
                         split="dev",
@@ -1147,7 +1510,7 @@ class RunLogTest(unittest.TestCase):
             self.assertEqual(
                 set(saved),
                 {
-                    "run_id", "timestamp_utc", "git_commit", "model",
+                    "run_id", "timestamp_utc", "git_commit", "mode", "model",
                     "base_url_host", "max_steps", "temperature",
                     "system_prompt_sha256", "split", "pass_rate", "report_path",
                 },
@@ -1155,6 +1518,7 @@ class RunLogTest(unittest.TestCase):
             self.assertEqual(saved["run_id"], "run-123")
             self.assertEqual(saved["timestamp_utc"], "2026-12-15T00:00:00+00:00")
             self.assertEqual(saved["git_commit"], "deadbeef")
+            self.assertEqual(saved["mode"], "live")
             self.assertEqual(saved["model"], "gpt-test")
             self.assertEqual(saved["base_url_host"], "api.example.com")
             self.assertEqual(saved["max_steps"], 8)
@@ -1182,11 +1546,193 @@ class RunLogTest(unittest.TestCase):
             log_path = Path(tmp) / "runs.jsonl"
             with mock.patch.object(agent_eval.subprocess, "run", side_effect=OSError("no git")):
                 row = append_run_log(
-                    model="m", max_steps=8, split="dev", pass_rate=None,
-                    log_path=log_path,
+                    mode="live", model="m", max_steps=8, split="dev",
+                    pass_rate=None, log_path=log_path,
                 )
             self.assertIsNone(row["git_commit"])
             self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_cli_appends_live_and_replay_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "runs.jsonl"
+            replay_path = Path(tmp) / "old.json"
+            replay_path.write_text(
+                json.dumps(
+                    {"split": "dev", "max_steps": 6, "model": "m", "results": []}
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "load_cases", return_value=[]),
+                mock.patch.object(agent_eval, "make_client", return_value=object()),
+                mock.patch.object(
+                    agent_eval,
+                    "evaluate_agent",
+                    return_value={"pass_rate": 0.0, "split": "dev", "max_steps": 6},
+                ),
+                mock.patch.object(agent_eval, "format_agent_summary", return_value=""),
+                mock.patch.object(agent_eval, "write_agent_report"),
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch.object(
+                    agent_eval,
+                    "append_run_log",
+                    wraps=agent_eval.append_run_log,
+                ) as append,
+                mock.patch("builtins.print"),
+            ):
+                agent_eval.main(["--split", "dev", "--no-judge"])
+                self.assertEqual(append.call_args.kwargs["mode"], "live")
+
+                append.reset_mock()
+                agent_eval.main(
+                    ["--replay", str(replay_path), "--split", "dev", "--no-judge"]
+                )
+                self.assertEqual(append.call_args.kwargs["mode"], "replay")
+
+            rows = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual([row["mode"] for row in rows], ["live", "replay"])
+
+
+class CaseIdsSubsetTest(unittest.TestCase):
+    CASES = [
+        make_case("qa-001", "docs_qa"),
+        make_case("inc-001"),
+        make_case("adv-001", "adversarial"),
+    ]
+
+    def test_case_ids_runs_only_selected_cases_and_marks_subset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "reports" / "subset.json"
+            log_path = Path(tmp) / "runs.jsonl"
+            db_path = Path(tmp) / "missing.db"
+            seen = []
+
+            def runner(case):
+                seen.append(case["id"])
+                return make_result(answer="ok")
+
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "load_cases", return_value=self.CASES),
+                mock.patch.object(agent_eval, "make_client", return_value=object()),
+                mock.patch.object(agent_eval, "make_agent_runner", return_value=runner),
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch("builtins.print"),
+            ):
+                rc = agent_eval.main([
+                    "--split", "dev",
+                    "--case-ids", "inc-001, qa-001, qa-001",
+                    "--json", str(out_path),
+                    "--no-judge",
+                    "--db", str(db_path),
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, ["qa-001", "inc-001"])
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["subset"])
+            self.assertEqual(report["case_ids"], ["qa-001", "inc-001"])
+            self.assertEqual(report["cases"], 2)
+            markdown = out_path.with_suffix(".md").read_text(encoding="utf-8")
+            self.assertIn("Partial run", markdown)
+            self.assertIn("not comparable to a full run", markdown)
+            self.assertIn("qa-001, inc-001", markdown)
+            log_row = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertTrue(log_row["subset"])
+            self.assertEqual(log_row["case_ids"], ["qa-001", "inc-001"])
+
+    def test_unknown_or_empty_case_ids_rejected(self):
+        for raw in ("qa-999", "qa-001,qa-999", "", "qa-001,,inc-001"):
+            with self.subTest(raw=raw):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_path = Path(tmp) / "subset.json"
+                    log_path = Path(tmp) / "runs.jsonl"
+                    with (
+                        mock.patch.object(agent_eval, "configure_console"),
+                        mock.patch.object(agent_eval, "load_cases", return_value=self.CASES),
+                        mock.patch.object(
+                            agent_eval, "make_client",
+                            side_effect=AssertionError("should not create client"),
+                        ),
+                        mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                        mock.patch("builtins.print"),
+                    ):
+                        rc = agent_eval.main([
+                            "--split", "dev", "--case-ids", raw,
+                            "--json", str(out_path), "--no-judge",
+                        ])
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(out_path.exists())
+                    self.assertFalse(log_path.exists())
+
+    def test_case_ids_rejected_in_replay_mode(self):
+        replay_path = REPO_ROOT / "fixtures" / "replay" / "agent-dev-v1.json"
+        with mock.patch("builtins.print"):
+            rc = agent_eval.main([
+                "--replay", str(replay_path), "--case-ids", "qa-001", "--no-judge",
+            ])
+        self.assertEqual(rc, 2)
+
+    def test_subset_refuses_baseline_filenames(self):
+        for name in ("baseline.json", "BASELINE.json"):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_path = Path(tmp) / name
+                    log_path = Path(tmp) / "runs.jsonl"
+                    with (
+                        mock.patch.object(agent_eval, "configure_console"),
+                        mock.patch.object(agent_eval, "load_cases", return_value=self.CASES),
+                        mock.patch.object(
+                            agent_eval, "make_client",
+                            side_effect=AssertionError("should not create client"),
+                        ),
+                        mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                        mock.patch("builtins.print"),
+                    ):
+                        rc = agent_eval.main([
+                            "--split", "dev", "--case-ids", "qa-001",
+                            "--json", str(out_path), "--no-judge",
+                        ])
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(out_path.exists())
+                    self.assertFalse(out_path.with_suffix(".md").exists())
+                    self.assertFalse(out_path.with_suffix(".partial.jsonl").exists())
+                    self.assertFalse(log_path.exists())
+
+    def test_replay_and_ci_gate_are_unaffected(self):
+        from scripts import ci_gates
+
+        replay_path = REPO_ROOT / "fixtures" / "replay" / "agent-dev-v1.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "replay.json"
+            log_path = Path(tmp) / "runs.jsonl"
+            db_path = Path(tmp) / "index.db"
+            build_index(CORPUS, db_path)
+            with (
+                mock.patch.object(agent_eval, "configure_console"),
+                mock.patch.object(agent_eval, "DEFAULT_RUN_LOG", log_path),
+                mock.patch("builtins.print"),
+            ):
+                rc = agent_eval.main([
+                    "--replay", str(replay_path),
+                    "--json", str(out_path),
+                    "--no-judge",
+                    "--db", str(db_path),
+                ])
+                self.assertEqual(rc, 0)
+                passed = ci_gates.replay_gate(
+                    actual_path=out_path, recorded_path=replay_path
+                )
+            self.assertTrue(passed)
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertNotIn("subset", report)
+            self.assertNotIn("case_ids", report)
+            log_row = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertNotIn("subset", log_row)
 
 
 if __name__ == "__main__":
